@@ -492,6 +492,10 @@ export function CurrentPositions({
   const totalInvested = filteredPositions.reduce((sum, pos) => sum + pos.totalCost, 0);
   const totalValue = filteredPositions.reduce((sum, pos) => sum + (getPositionEurValues(pos).totalValueConverted || 0), 0);
   const totalLatentGainLoss = filteredPositions.reduce((sum, pos) => sum + (getPositionEurValues(pos).latentGainLossConverted || 0), 0);
+  const totalRealized = filteredPositions.reduce((sum, pos) => {
+    const data = realizedDataByCode[(pos.code || "").toUpperCase()];
+    return sum + (data ? data.gainLoss + data.dividends : 0);
+  }, 0);
   const totalLatentGainLossPercent = totalInvested > 0 ? (totalLatentGainLoss / totalInvested) * 100 : 0;
   const totalPortfolio = totalValue + displayCash;
   // Pour convertir portfolio_currency → EUR : diviser par le taux (1 EUR = ? devise)
@@ -863,7 +867,13 @@ export function CurrentPositions({
                     </div>
                     <div className="text-xs text-muted-foreground">{formatPercent(totalLatentGainLossPercent)}</div>
                   </TableCell>
-                  {hasRealizedCol && <TableCell />}
+                  {hasRealizedCol && (
+                    <TableCell className="text-right whitespace-nowrap">
+                      <div className={totalRealized >= 0 ? "text-positive" : "text-negative"}>
+                        {formatCurrency(totalRealized, portfolioCurrency)}
+                      </div>
+                    </TableCell>
+                  )}
                   {portfolioCategory === "Trading" && (
                     <>
                       <TableCell></TableCell>
