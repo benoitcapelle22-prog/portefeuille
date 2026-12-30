@@ -3,9 +3,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Transaction } from "./TransactionForm";
+import { Portfolio } from "./PortfolioSelector";
 import { Search, X, ChevronUp, ChevronDown, ChevronsUpDown, Pencil, Trash2, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { EditDividendDialog, type DividendRow } from "./EditDividendDialog";
+import { grossAmount, netDividend } from "../utils/positions";
 import { formatCurrency as formatCurrencyUtil, formatDate as formatDateUtil } from "../utils/format";
 
 interface DividendsHistoryProps {
@@ -13,6 +15,10 @@ interface DividendsHistoryProps {
   portfolioCurrency?: "EUR" | "USD" | "GBP" | "CHF" | "JPY" | "CAD" | "DKK" | "SEK";
   onNewDividend?: () => void;
   onDeleteDividend?: (id: string) => void;
+  onEditDividend?: (updated: Transaction) => Promise<void>;
+  /** Transaction telle qu'enregistrée, dans la devise de son portefeuille. */
+  findTransaction?: (id: string) => Transaction | undefined;
+  portfolios?: Portfolio[];
 }
 
 type SortKey =
@@ -31,7 +37,7 @@ type SortDir = "asc" | "desc";
 
 type SortKeyByTitle = "code" | "name" | "totalAmount" | "taxAmount" | "netAmount" | "count";
 
-export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNewDividend, onDeleteDividend }: DividendsHistoryProps) {
+export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNewDividend, onDeleteDividend, onEditDividend, findTransaction, portfolios }: DividendsHistoryProps) {
   const [view, setView] = useState<"operations" | "titres">("operations");
   const [searchFilter, setSearchFilter] = useState("");
   const [startDate, setStartDate] = useState("");
@@ -50,6 +56,7 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
   // ✅ dialog edit dédiée dividende
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<DividendRow | null>(null);
+  const [editingOriginal, setEditingOriginal] = useState<Transaction | null>(null);
 
   useEffect(() => {
     setLocalTransactions(transactions);
@@ -106,9 +113,9 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
 
   const enriched = filteredDividends.map(d => ({
     ...d,
-    totalAmount: (d.unitPrice * d.quantity) * d.conversionRate,
-    taxAmount: (d.tax || 0) * d.conversionRate,
-    netAmount: (d.unitPrice * d.quantity) * d.conversionRate - (d.tax || 0) * d.conversionRate,
+    totalAmount: grossAmount(d),
+    taxAmount: d.tax || 0,
+    netAmount: netDividend(d),
   }));
 
   const sortedDividends = [...enriched].sort((a, b) => {
@@ -130,8 +137,8 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
     return sortDir === "asc" ? aVal - bVal : bVal - aVal;
   });
 
-  const totalDividends = filteredDividends.reduce((sum, d) => sum + (d.unitPrice * d.quantity) * d.conversionRate, 0);
-  const totalTax = filteredDividends.reduce((sum, d) => sum + (d.tax || 0) * d.conversionRate, 0);
+  const totalDividends = filteredDividends.reduce((sum, d) => sum + grossAmount(d), 0);
+  const totalTax = filteredDividends.reduce((sum, d) => sum + (d.tax || 0), 0);
   const totalNetDividends = totalDividends - totalTax;
 
   const hasActiveFilters = searchFilter !== "" || startDate !== "" || endDate !== "" || yearFilter !== "all";
@@ -142,8 +149,8 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
     const map: Record<string, { code: string; name: string; portfolioCode?: string; totalAmount: number; taxAmount: number; netAmount: number; count: number }> = {};
     for (const d of filteredDividends) {
       const key = `${d.portfolioCode || ""}-${d.code}`;
-      const total = d.unitPrice * d.quantity * d.conversionRate;
-      const tax = (d.tax || 0) * d.conversionRate;
+      const total = grossAmount(d);
+      const tax = d.tax || 0;
       if (!map[key]) {
         map[key] = { code: d.code, name: d.name, portfolioCode: d.portfolioCode, totalAmount: 0, taxAmount: 0, netAmount: 0, count: 0 };
       }
@@ -185,7 +192,10 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
     onDeleteDividend?.(id);
   };
 
-  const openEdit = (d: any) => {
+  const openEdit = (shown: Transaction) => {
+    // En vue consolidée, `shown` est converti en EUR : on édite la transaction enregistrée.
+    const d = findTransaction?.(shown.id) ?? shown;
+    setEditingOriginal(d);
     const row: DividendRow = {
       id: d.id,
       date: d.date,
@@ -398,9 +408,11 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
               open={editOpen}
               onOpenChange={setEditOpen}
               dividend={editing}
-              portfolioCurrency={portfolioCurrency}
-              onSaved={(updated) => {
-                setLocalTransactions(prev => prev.map(t => (t.id === updated.id ? (updated as any) : t)));
+              portfolioCurrency={portfolios?.find(p => p.id === editingOriginal?.portfolioId)?.currency ?? portfolioCurrency}
+              onSaved={async (updated) => {
+                if (editingOriginal) {
+                  await onEditDividend?.({ ...editingOriginal, ...updated, tax: updated.tax ?? 0 } as Transaction);
+                }
               }}
             />
 

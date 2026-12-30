@@ -25,6 +25,8 @@ export interface Transaction {
   portfolioCode?: string;
   sector?: string;
   portfolioToEurRate?: number;
+  /** Renseigné dans la vue consolidée. */
+  portfolioId?: string;
 }
 
 interface TransactionFormProps {

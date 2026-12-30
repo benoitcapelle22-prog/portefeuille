@@ -14,6 +14,7 @@ export function TransactionsPage() {
     currentPortfolio,
     handleDeleteTransaction,
     handleEditTransaction,
+    findTransaction,
     handlePositionAction,
     handleUpdateCash,
     handleUpdateStopLoss,
@@ -98,6 +99,9 @@ export function TransactionsPage() {
           portfolioCurrency={displayCurrency}
           onNewDividend={() => { setDialogInitialData({ type: "dividende" }); setDialogOpen(true); }}
           onDeleteDividend={handleDeleteTransaction}
+          onEditDividend={handleEditTransaction}
+          findTransaction={findTransaction}
+          portfolios={portfolios}
         />
       )}
 
@@ -106,6 +110,7 @@ export function TransactionsPage() {
           transactions={currentData.transactions}
           onDeleteTransaction={handleDeleteTransaction}
           onEditTransaction={handleEditTransaction}
+          findTransaction={findTransaction}
           portfolioCurrency={displayCurrency}
           portfolios={portfolios}
           currentPortfolio={currentPortfolio}

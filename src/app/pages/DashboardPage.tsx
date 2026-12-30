@@ -2,6 +2,7 @@ import { useMemo, useEffect } from "react";
 import { Dashboard } from "../components/Dashboard";
 import { usePortfolio } from "../components/PortfolioLayout";
 import { useQuotes } from "../hooks/useQuotes";
+import { convertCurrency } from "../utils/positions";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 
 export function DashboardPage() {
@@ -43,11 +44,7 @@ export function DashboardPage() {
       if (effectivePrice === undefined || !Number.isFinite(effectivePrice)) return { ...p };
 
       const posCurrency = p.currency || portfolioCurrency;
-      const isForeign = posCurrency !== portfolioCurrency;
-      const convRate = isForeign ? getConversionRate(posCurrency) : 1;
-
-      const totalValueRaw = p.quantity * effectivePrice;
-      const totalValue = convRate > 0 ? totalValueRaw / convRate : totalValueRaw;
+      const totalValue = convertCurrency(p.quantity * effectivePrice, posCurrency, portfolioCurrency, getConversionRate);
       const latentGainLoss = totalValue - p.totalCost;
       const latentGainLossPercent = p.totalCost > 0 ? (latentGainLoss / p.totalCost) * 100 : 0;
       return { ...p, currentPrice: effectivePrice, totalValue, latentGainLoss, latentGainLossPercent };

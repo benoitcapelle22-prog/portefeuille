@@ -52,6 +52,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useQuotes } from "../hooks/useQuotes";
 import { useHistoricalPrices } from "../hooks/useHistoricalPrices";
 import { fetchAndSavePricesForDate } from "../../services/pricesHistory";
+import { computeCash, convertCurrency, netDividend, normalizeCode, replayByPortfolio } from "../utils/positions";
 import { formatCurrency as formatCurrencyUtil, formatCurrencyRange, formatDate as formatDateUtil } from "../utils/format";
 
 export interface Position {
@@ -196,17 +197,7 @@ export function CurrentPositions({
   // Symboles à interroger : positions actuelles + positions ouvertes à endDate (positions clôturées depuis)
   const historicalSymbols = useMemo(() => {
     if (!endDate || !transactions || transactions.length === 0) return symbols;
-    const cutoff = new Date(endDate);
-    cutoff.setHours(23, 59, 59, 999);
-    const qtyMap: Record<string, number> = {};
-    const sorted = [...transactions]
-      .filter(t => (t.type === "achat" || t.type === "vente") && new Date(t.date) <= cutoff)
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    for (const tx of sorted) {
-      const code = (tx.code || "").trim().toUpperCase();
-      qtyMap[code] = (qtyMap[code] || 0) + (tx.type === "achat" ? tx.quantity : -tx.quantity);
-    }
-    const historicalCodes = Object.keys(qtyMap).filter(c => qtyMap[c] > 0);
+    const historicalCodes = replayByPortfolio(transactions, endDate).positions.map(p => normalizeCode(p.code));
     return Array.from(new Set([...symbols, ...historicalCodes]));
   }, [endDate, transactions, symbols]);
 
@@ -308,60 +299,19 @@ export function CurrentPositions({
     if (!validDate || !transactions || transactions.length === 0) {
       return positionsWithPrices;
     }
-    const endDate = validDate;
-
-    const cutoff = new Date(endDate);
-    cutoff.setHours(23, 59, 59, 999);
-
-    // Rejouer les transactions achat/vente jusqu'à la date cutoff
-    const posMap: Record<string, { quantity: number; totalCost: number; pru: number }> = {};
-
-    const sorted = [...transactions]
-      .filter(t => t.type === "achat" || t.type === "vente")
-      .filter(t => new Date(t.date) <= cutoff)
-      .sort((a, b) => {
-        const diff = new Date(a.date).getTime() - new Date(b.date).getTime();
-        if (diff !== 0) return diff;
-        if (a.type === "achat" && b.type === "vente") return -1;
-        if (a.type === "vente" && b.type === "achat") return 1;
-        return 0;
-      });
-
-    for (const tx of sorted) {
-      const code = (tx.code || "").trim().toUpperCase();
-      const convertedPrice = tx.unitPrice * (tx.conversionRate || 1);
-
-      if (tx.type === "achat") {
-        const cost = tx.quantity * convertedPrice + (tx.fees || 0) + (tx.tff || 0);
-        if (posMap[code]) {
-          const newTotal = posMap[code].totalCost + cost;
-          const newQty = posMap[code].quantity + tx.quantity;
-          posMap[code] = { quantity: newQty, totalCost: newTotal, pru: newTotal / newQty };
-        } else {
-          posMap[code] = { quantity: tx.quantity, totalCost: cost, pru: cost / tx.quantity };
-        }
-      } else if (tx.type === "vente") {
-        if (!posMap[code] || posMap[code].quantity < tx.quantity) continue;
-        const newQty = posMap[code].quantity - tx.quantity;
-        const removedCost = tx.quantity * posMap[code].pru;
-        if (newQty === 0) {
-          delete posMap[code];
-        } else {
-          posMap[code] = { quantity: newQty, totalCost: posMap[code].totalCost - removedCost, pru: posMap[code].pru };
-        }
-      }
-    }
-
-    // Reconstruire les positions en fusionnant avec les données existantes (cours, stopLoss, etc.)
-    return Object.entries(posMap).map(([code, calc]) => {
-      const existing = positionsWithPrices.find(p => (p.code || "").trim().toUpperCase() === code);
+    // Un calcul par portefeuille : en vue consolidée, un même titre garde une ligne et un PRU par portefeuille.
+    return replayByPortfolio(transactions, validDate).positions.map(calc => {
+      const code = normalizeCode(calc.code);
+      const existing = positionsWithPrices.find(p =>
+        normalizeCode(p.code) === code && p.portfolioId === calc.portfolioId
+      );
 
       // Cours historique : priorité postFetchPrices > historicalPrices > cours live existant
       const historicalPrice = postFetchPrices[code] ?? historicalPrices[code] ?? existing?.currentPrice;
 
       const base: Position = existing
         ? { ...existing, quantity: calc.quantity, totalCost: calc.totalCost, pru: calc.pru, currentPrice: historicalPrice }
-        : { code, name: code, quantity: calc.quantity, totalCost: calc.totalCost, pru: calc.pru, currentPrice: historicalPrice };
+        : { ...calc, currentPrice: historicalPrice };
 
       if (historicalPrice !== undefined && Number.isFinite(historicalPrice)) {
         const totalValue = base.quantity * historicalPrice;
@@ -379,25 +329,7 @@ export function CurrentPositions({
   // Recalcul des liquidités à la date du filtre (replay de toutes les transactions)
   const historicalCash = useMemo(() => {
     if (!validDate || !transactions || transactions.length === 0) return null;
-    const cutoff = new Date(validDate);
-    cutoff.setHours(23, 59, 59, 999);
-    let c = 0;
-    const sorted = [...transactions]
-      .filter(t => new Date(t.date) <= cutoff)
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    for (const t of sorted) {
-      const conv = t.conversionRate || 1;
-      switch (t.type) {
-        case "depot":    c += t.unitPrice; break;
-        case "retrait":  c -= t.unitPrice; break;
-        case "frais":    c -= t.unitPrice; break;
-        case "interets": c += t.unitPrice; break;
-        case "achat":    c -= t.quantity * t.unitPrice * conv + (t.fees || 0) + (t.tff || 0); break;
-        case "vente":    c += t.quantity * t.unitPrice * conv - (t.fees || 0); break;
-        case "dividende": c += t.quantity * t.unitPrice * conv - ((t as any).tax || 0) * conv; break;
-      }
-    }
-    return c;
+    return computeCash(transactions, validDate);
   }, [endDate, transactions]);
 
   const displayCash = historicalCash !== null ? historicalCash : cash;
@@ -454,10 +386,10 @@ export function CurrentPositions({
       };
     }
 
-    // getConversionRate retourne "1 EUR = ? devise", donc pour convertir devise → EUR on divise
-    const convRate = getConversionRate(posCurrency);
     const totalValueRaw = pos.currentPrice !== undefined ? pos.quantity * pos.currentPrice : undefined;
-    const totalValueConverted = totalValueRaw !== undefined && convRate > 0 ? totalValueRaw / convRate : undefined;
+    const totalValueConverted = totalValueRaw !== undefined
+      ? convertCurrency(totalValueRaw, posCurrency, portfolioCurrency, getConversionRate)
+      : undefined;
     const latentGainLossConverted = totalValueConverted !== undefined ? totalValueConverted - pos.totalCost : undefined;
     const latentGainLossPercentConverted =
       latentGainLossConverted !== undefined && pos.totalCost > 0
@@ -467,12 +399,14 @@ export function CurrentPositions({
     return { totalValueConverted, totalValueRaw, latentGainLossConverted, latentGainLossPercentConverted };
   };
 
+  // Clé incluant le portefeuille : un titre détenu dans deux portefeuilles n'est pas compté deux fois
+  const realizedKey = (p: { code: string; portfolioCode?: string }) => `${p.portfolioCode ?? ""}|${normalizeCode(p.code)}`;
   const realizedDataByCode = useMemo(() => {
     const map: Record<string, { gainLoss: number; dividends: number }> = {};
     // PV/MV réalisées depuis les positions clôturées
     if (closedPositions) {
       for (const cp of closedPositions) {
-        const key = cp.code.toUpperCase();
+        const key = realizedKey(cp);
         if (!map[key]) map[key] = { gainLoss: 0, dividends: 0 };
         map[key].gainLoss += cp.gainLoss;
       }
@@ -481,9 +415,9 @@ export function CurrentPositions({
     if (transactions) {
       for (const t of transactions) {
         if (t.type !== "dividende" || !t.code) continue;
-        const key = t.code.toUpperCase();
+        const key = realizedKey(t);
         if (!map[key]) map[key] = { gainLoss: 0, dividends: 0 };
-        map[key].dividends += (t.unitPrice * t.quantity) * (t.conversionRate || 1) - (t.tax || 0);
+        map[key].dividends += netDividend(t);
       }
     }
     return map;
@@ -493,7 +427,7 @@ export function CurrentPositions({
   const totalValue = filteredPositions.reduce((sum, pos) => sum + (getPositionEurValues(pos).totalValueConverted || 0), 0);
   const totalLatentGainLoss = filteredPositions.reduce((sum, pos) => sum + (getPositionEurValues(pos).latentGainLossConverted || 0), 0);
   const totalRealized = filteredPositions.reduce((sum, pos) => {
-    const data = realizedDataByCode[(pos.code || "").toUpperCase()];
+    const data = realizedDataByCode[realizedKey(pos)];
     return sum + (data ? data.gainLoss + data.dividends : 0);
   }, 0);
   const totalLatentGainLossPercent = totalInvested > 0 ? (totalLatentGainLoss / totalInvested) * 100 : 0;
@@ -768,7 +702,7 @@ export function CurrentPositions({
 
                       {/* Gains réalisés (PV/MV + dividendes) depuis l'origine */}
                       {hasRealizedCol && (() => {
-                        const data = realizedDataByCode[(position.code || "").toUpperCase()];
+                        const data = realizedDataByCode[realizedKey(position)];
                         if (!data) return <TableCell className="text-right text-muted-foreground">—</TableCell>;
                         const total = data.gainLoss + data.dividends;
                         return (

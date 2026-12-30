@@ -14,6 +14,7 @@ import { useState, useMemo, useEffect } from "react";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipTrigger, TooltipContent } from "./ui/tooltip";
+import { computeCash, grossAmount, netDividend, normalizeCode, replayByPortfolio } from "../utils/positions";
 import { formatCurrency as formatCurrencyUtil, formatMonthYear } from "../utils/format";
 
 const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884D8', '#82CA9D', '#FFC658', '#8DD1E1', '#D084D0', '#A4DE6C'];
@@ -44,19 +45,6 @@ function getMonth(dateStr: string): number {
     return parseInt(dateStr.split("/")[1]) - 1;
   }
   return new Date(dateStr).getMonth();
-}
-
-function normalizeDate(dateStr: string): string {
-  if (!dateStr) return "";
-  // DD/MM/YYYY → YYYY-MM-DD
-  if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) {
-    return `${dateStr.slice(6)}-${dateStr.slice(3, 5)}-${dateStr.slice(0, 2)}`;
-  }
-  // YYYY/MM/DD → YYYY-MM-DD
-  if (/^\d{4}\/\d{2}\/\d{2}$/.test(dateStr)) {
-    return dateStr.replace(/\//g, "-");
-  }
-  return dateStr.substring(0, 10);
 }
 
 function deltaColor(val: number, higherIsBetter = true) {
@@ -108,7 +96,7 @@ function cumulByMonth(closed: ClosedPosition[], transactions: Transaction[], yea
     const trades = closed.filter(p => getYear(p.saleDate) === year && getMonth(p.saleDate) === m);
     cumul += trades.reduce((s, p) => s + (p.gainLoss || 0), 0);
     const divs = transactions.filter(t => t.type === "dividende" && getYear(t.date) === year && getMonth(t.date) === m);
-    cumul += divs.reduce((s, t) => s + t.quantity * t.unitPrice * (t.conversionRate || 1), 0);
+    cumul += divs.reduce((s, t) => s + grossAmount(t), 0);
     result.push({ month: MONTH_LABELS[m], value: cumul });
   }
   return result;
@@ -205,46 +193,23 @@ export function Dashboard({
 
         if (allDates.length === 0) return;
 
-        // Replay des transactions avec PRU correct.
         // Les données mensuelles Yahoo sont datées au 1er du mois mais représentent
         // le cours de clôture de fin de mois → on applique toutes les transactions du mois.
         const result: { month: string; valuation: number; invested: number }[] = [];
-        const posQty: Record<string, number> = {};
-        const posCost: Record<string, number> = {};
-        let txIdx = 0;
-
         for (const dateStr of allDates) {
-          const [y, m] = dateStr.split("-").map(Number);
-          const endOfMonth = new Date(y, m, 0).toISOString().split("T")[0];
+          const endOfMonth = `${dateStr.substring(0, 7)}-31`; // borne de comparaison, pas une date réelle
 
-          while (txIdx < sortedTx.length && sortedTx[txIdx].date.substring(0, 10) <= endOfMonth) {
-            const t = sortedTx[txIdx];
-            const code = t.code.trim().toUpperCase();
-            const conv = t.conversionRate || 1;
-            if (t.type === "achat") {
-              const cost = t.quantity * t.unitPrice * conv + (t.fees || 0) * conv + (t.tff || 0) * conv;
-              posQty[code] = (posQty[code] || 0) + t.quantity;
-              posCost[code] = (posCost[code] || 0) + cost;
-            } else {
-              const qty = posQty[code] || 0;
-              const cost = posCost[code] || 0;
-              const pru = qty > 0 ? cost / qty : 0;
-              const soldQty = Math.min(t.quantity, qty);
-              posQty[code] = Math.max(0, qty - soldQty);
-              posCost[code] = Math.max(0, cost - pru * soldQty);
-            }
-            txIdx++;
-          }
+          const { positions: monthPositions } = replayByPortfolio(sortedTx, endOfMonth);
 
           let valuation = 0;
           let hasPrice = false;
           let invested = 0;
-          for (const [sym, qty] of Object.entries(posQty)) {
-            if (qty <= 0) continue;
+          for (const { code, quantity: qty, totalCost } of monthPositions) {
+            const sym = normalizeCode(code);
             const price = priceMap[sym]?.[dateStr];
             // Convertir le cours en EUR (les cours Yahoo sont en devise native du titre)
             if (price !== undefined) { valuation += qty * price * (symbolConvRate[sym] || 1); hasPrice = true; }
-            invested += posCost[sym] || 0;
+            invested += totalCost;
           }
           if (!hasPrice) continue;
 
@@ -321,57 +286,10 @@ export function Dashboard({
     const cutoff = endDate || (yearFilter !== "all" ? `${yearFilter}-12-31` : null);
     if (!cutoff) return null;
 
-    const posMap = new Map<string, { totalCost: number; quantity: number }>();
-    let historicalCash = 0;
+    const { positions: hPositions } = replayByPortfolio(transactions, cutoff);
+    const totalCost = hPositions.reduce((s, p) => s + p.totalCost, 0);
 
-    const typeRank = (type: string) => type === "achat" ? 0 : type === "vente" ? 2 : 1;
-
-    const sorted = [...transactions]
-      .filter(t => normalizeDate(t.date) <= cutoff)
-      .sort((a, b) => {
-        const dateCmp = normalizeDate(a.date).localeCompare(normalizeDate(b.date));
-        if (dateCmp !== 0) return dateCmp;
-        // Même date : rang numérique strict achat(0) < autres(1) < vente(2)
-        return typeRank(a.type) - typeRank(b.type);
-      });
-
-    for (const t of sorted) {
-      const conv = t.conversionRate || 1;
-      const code = (t.code || "").trim().toUpperCase();
-      switch (t.type) {
-        case "achat": {
-          const cost = t.quantity * t.unitPrice * conv + (t.fees || 0) + (t.tff || 0);
-          const ex = posMap.get(code);
-          if (ex) { ex.totalCost += cost; ex.quantity += t.quantity; }
-          else posMap.set(code, { totalCost: cost, quantity: t.quantity });
-          historicalCash -= cost;
-          break;
-        }
-        case "vente": {
-          const ex = posMap.get(code);
-          if (ex && ex.quantity > 0) {
-            const pru = ex.totalCost / ex.quantity;
-            ex.quantity -= t.quantity;
-            ex.totalCost -= pru * t.quantity;
-            if (ex.quantity <= 0) posMap.delete(code);
-          }
-          historicalCash += t.quantity * t.unitPrice * conv - (t.fees || 0);
-          break;
-        }
-        case "depot":    historicalCash += t.unitPrice; break;
-        case "retrait":  historicalCash -= t.unitPrice; break;
-        case "frais":    historicalCash -= t.unitPrice; break;
-        case "interets": historicalCash += t.unitPrice; break;
-        case "dividende": historicalCash += t.quantity * t.unitPrice * conv - (t.tax || 0) * conv; break;
-      }
-    }
-
-    const totalCost = Array.from(posMap.values()).reduce((s, p) => s + Math.max(0, p.totalCost), 0);
-    const hPositions = Array.from(posMap.entries())
-      .filter(([, p]) => p.quantity > 0)
-      .map(([code, p]) => ({ code, quantity: p.quantity, totalCost: Math.max(0, p.totalCost) }));
-
-    return { totalCost, cash: historicalCash, positions: hPositions, cutoff };
+    return { totalCost, cash: computeCash(transactions, cutoff), positions: hPositions, cutoff };
   }, [transactions, yearFilter, endDate]);
 
   useEffect(() => {
@@ -443,7 +361,7 @@ export function Dashboard({
   const realizedGainLoss          = filteredClosedPositions.reduce((sum, p) => sum + (p.gainLoss || 0), 0);
   const totalDividends            = filteredTransactions
     .filter(t => t.type === "dividende")
-    .reduce((sum, t) => sum + t.unitPrice * t.quantity * t.conversionRate - (t.tax || 0) * t.conversionRate, 0);
+    .reduce((sum, t) => sum + netDividend(t), 0);
   const totalGainLoss        = displayUnrealizedGL + realizedGainLoss + totalDividends;
   const totalGainLossPercent = displayInvestedBase > 0 ? (totalGainLoss / displayInvestedBase) * 100 : 0;
 
@@ -457,7 +375,7 @@ export function Dashboard({
     .filter(t => t.type === "dividende")
     .reduce((acc, t) => {
       const month = formatMonthYear(t.date);
-      const amount = t.unitPrice * t.quantity * t.conversionRate - (t.tax || 0) * t.conversionRate;
+      const amount = netDividend(t);
       const ex = acc.find(i => i.month === month);
       if (ex) ex.amount += amount; else acc.push({ month, amount });
       return acc;
@@ -534,10 +452,10 @@ export function Dashboard({
 
   const grossDividendsN = transactions
     .filter(t => t.type === "dividende" && getYear(t.date) === N)
-    .reduce((sum, t) => sum + t.quantity * t.unitPrice * (t.conversionRate || 1), 0);
+    .reduce((sum, t) => sum + grossAmount(t), 0);
   const grossDividendsN1 = transactions
     .filter(t => t.type === "dividende" && getYear(t.date) === N1)
-    .reduce((sum, t) => sum + t.quantity * t.unitPrice * (t.conversionRate || 1), 0);
+    .reduce((sum, t) => sum + grossAmount(t), 0);
 
   const ratioAdjN  = sN.losses  > 0 ? (sN.gains  + grossDividendsN)  / sN.losses  : (sN.gains  + grossDividendsN)  > 0 ? Infinity : 0;
   const ratioAdjN1 = sN1.losses > 0 ? (sN1.gains + grossDividendsN1) / sN1.losses : (sN1.gains + grossDividendsN1) > 0 ? Infinity : 0;
@@ -708,7 +626,7 @@ export function Dashboard({
                         <Pie data={portfolioDistribution} cx="50%" cy="50%" labelLine={false} label={({ name, percent }) => `${name} (${percent.toFixed(1)}%)`} outerRadius={80} dataKey="value">
                           {portfolioDistribution.map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}
                         </Pie>
-                        <Tooltip formatter={(v) => formatCurrency(v as number)} />
+                        <RechartsTooltip formatter={(v) => formatCurrency(v as number)} />
                       </PieChart>
                     </ResponsiveContainer>
                   </div>
@@ -725,7 +643,7 @@ export function Dashboard({
                         <Pie data={sectorDistribution} cx="50%" cy="50%" labelLine={false} label={({ name, percent }) => `${name} (${percent.toFixed(1)}%)`} outerRadius={80} dataKey="value">
                           {sectorDistribution.map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}
                         </Pie>
-                        <Tooltip formatter={(v) => formatCurrency(v as number)} />
+                        <RechartsTooltip formatter={(v) => formatCurrency(v as number)} />
                       </PieChart>
                     </ResponsiveContainer>
                   </div>
@@ -763,7 +681,7 @@ export function Dashboard({
                                 if (v >= 1_000) return `${Math.round(v / 1_000)}k`;
                                 return `${v}`;
                               }} />
-                              <Tooltip formatter={(v) => formatCurrency(v as number)} />
+                              <RechartsTooltip formatter={(v) => formatCurrency(v as number)} />
                               <Legend />
                               <Line type="monotone" dataKey="invested" stroke="#8884d8" strokeWidth={2} name="Capital investi" dot={false} />
                               <Line type="monotone" dataKey="valuation" stroke="#00C49F" strokeWidth={2} name="Valorisation" dot={false} connectNulls />
@@ -789,7 +707,7 @@ export function Dashboard({
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={dividendsByMonth}>
                         <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="month" /><YAxis />
-                        <Tooltip formatter={(v) => formatCurrency(v as number)} /><Legend />
+                        <RechartsTooltip formatter={(v) => formatCurrency(v as number)} /><Legend />
                         <Bar dataKey="amount" fill="#00C49F" name="Dividendes" />
                       </BarChart>
                     </ResponsiveContainer>
@@ -834,7 +752,7 @@ export function Dashboard({
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={performanceByStock}>
                       <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="name" /><YAxis />
-                      <Tooltip formatter={(v) => formatCurrency(v as number)} labelFormatter={(l) => `Code: ${l}`} />
+                      <RechartsTooltip formatter={(v) => formatCurrency(v as number)} labelFormatter={(l) => `Code: ${l}`} />
                       <Bar dataKey="gainLoss" fill="#8884d8">
                         {performanceByStock.map((e, i) => <Cell key={i} fill={e.gainLoss >= 0 ? "#00C49F" : "#FF8042"} />)}
                       </Bar>
@@ -1003,7 +921,7 @@ export function Dashboard({
                           <XAxis dataKey="month" />
                           <YAxis />
                           <RechartsTooltip
-                            formatter={(v: number | null) => v !== null ? formatCurrency(v) : "—"}
+                            formatter={(v) => typeof v === "number" ? formatCurrency(v) : "—"}
                             labelFormatter={(label) => String(label)}
                           />
                           <Legend />
