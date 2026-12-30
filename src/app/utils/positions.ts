@@ -15,7 +15,7 @@ import type { Position } from "../components/CurrentPositions";
 import type { ClosedPosition } from "../components/ClosedPositions";
 
 /** Tolérance sur les quantités : 0,1 + 0,2 - 0,3 doit solder une position fractionnée. */
-const QUANTITY_EPSILON = 1e-9;
+const QUANTITY_TOLERANCE = 1e-6;
 
 type Amounts = Pick<Transaction, "type" | "quantity" | "unitPrice"> &
   Partial<Pick<Transaction, "conversionRate" | "fees" | "tff" | "tax">>;
@@ -153,7 +153,7 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
         });
       }
     } else if (t.type === "vente") {
-      if (!position || position.quantity + QUANTITY_EPSILON < t.quantity) {
+      if (!position || position.quantity + QUANTITY_TOLERANCE < t.quantity) {
         ignoredSales.push(t);
         continue;
       }
@@ -184,11 +184,17 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
 
       position.quantity -= t.quantity;
       position.totalCost -= totalPurchase;
-      if (position.quantity <= QUANTITY_EPSILON) open.delete(code);
+      if (position.quantity <= QUANTITY_TOLERANCE) open.delete(code);
     }
   }
 
   return { positions: [...open.values()], closedPositions, ignoredSales };
+}
+
+/** Ventes qui manquent de quantité après une modification, mais pas avant. */
+export function newlyIgnoredSales(before: readonly Transaction[], after: readonly Transaction[]): Transaction[] {
+  const known = new Set(replayTransactions(before).ignoredSales.map(t => t.id));
+  return replayTransactions(after).ignoredSales.filter(t => !known.has(t.id));
 }
 
 /**

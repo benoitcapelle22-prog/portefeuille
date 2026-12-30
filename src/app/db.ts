@@ -242,6 +242,19 @@ export async function deleteTransaction(id: string): Promise<void> {
   if (error) throw error;
 }
 
+// Suppression ciblée par lots, pour ne pas dépasser la longueur d'URL autorisée
+async function deleteByIds(table: 'transactions' | 'closed_positions', ids: string[]): Promise<void> {
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+    const { error } = await supabase.from(table).delete().in('id', ids.slice(i, i + CHUNK_SIZE));
+    if (error) throw error;
+  }
+}
+
+export async function deleteTransactionsByIds(ids: string[]): Promise<void> {
+  await deleteByIds('transactions', ids);
+}
+
 // ============================================================
 // POSITIONS
 // ============================================================
@@ -399,6 +412,10 @@ export async function bulkAddClosedPositions(cps: DBClosedPosition[]): Promise<v
 export async function deleteClosedPositionsByPortfolio(portfolioId: string): Promise<void> {
   const { error } = await supabase.from('closed_positions').delete().eq('portfolio_id', portfolioId);
   if (error) throw error;
+}
+
+export async function deleteClosedPositionsByIds(ids: string[]): Promise<void> {
+  await deleteByIds('closed_positions', ids);
 }
 
 // ============================================================

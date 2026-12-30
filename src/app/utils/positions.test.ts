@@ -5,6 +5,7 @@ import {
   compareTransactions,
   computeCash,
   convertCurrency,
+  newlyIgnoredSales,
   portfolioToEur,
   replayByPortfolio,
   replayTransactions,
@@ -137,6 +138,21 @@ describe("replayTransactions", () => {
       tx("achat", "2024-01-01", 10, 100), tx("vente", "2024-02-02", 10, 110),
     ], "2024-02-01");
     expect(positions).toMatchObject([{ quantity: 10 }]);
+  });
+});
+
+describe("newlyIgnoredSales", () => {
+  const purchase = tx("achat", "2024-01-01", 10, 100);
+  const sale = tx("vente", "2024-03-01", 10, 110);
+
+  it("refuse une vente trop grande, et une vente antidatée qui en prive une autre", () => {
+    const tooBig = tx("vente", "2024-02-01", 11, 110);
+    expect(newlyIgnoredSales([purchase], [purchase, tooBig])).toEqual([tooBig]);
+    expect(newlyIgnoredSales([purchase, sale], [purchase, sale, tx("vente", "2024-02-01", 1, 110)])).toEqual([sale]);
+  });
+
+  it("ne bloque pas sur une vente déjà en défaut dans l'historique", () => {
+    expect(newlyIgnoredSales([sale], [sale, tx("achat", "2024-04-01", 1, 100)])).toEqual([]);
   });
 });
 

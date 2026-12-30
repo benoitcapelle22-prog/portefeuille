@@ -238,12 +238,14 @@ export function TransactionDialog({
   const price    = parseFloat(unitPrice) || 0;
   const convRate = parseFloat(conversionRate) || 1;
   const feesVal  = parseFloat(fees) || 0;
-  const tffVal   = autoTFF ? (parseFloat(tff) || 0) : 0;
+  // TFF masquée dans ce formulaire (ex. vente importée) : conservée à la modification
+  const keptTff  = isEditMode && type === initialData?.type ? (initialData?.tff || 0) : 0;
+  const tffVal   = showTFF ? (autoTFF ? (parseFloat(tff) || 0) : 0) : keptTff;
 
   const montantBrutDevise    = qty * price;
   // convRate = "1 EUR = ? devise" → pour convertir devise → EUR on divise
   const montantBrutConverti  = convRate > 0 ? montantBrutDevise / convRate : montantBrutDevise;
-  const montantTotal = type === "achat" ? montantBrutConverti + feesVal + tffVal : montantBrutConverti - feesVal;
+  const montantTotal = type === "achat" ? montantBrutConverti + feesVal + tffVal : montantBrutConverti - feesVal - tffVal;
   const pruOuNet = qty > 0 ? montantTotal / qty : 0;
 
   function computeFees() {
@@ -277,7 +279,7 @@ export function TransactionDialog({
     if (!code || !name || !quantity || !unitPrice) { toast.error("Veuillez remplir tous les champs obligatoires"); return; }
     // PortfolioLayout utilise unitPrice * conversionRate → on stocke l'inverse (1 devise = ? EUR)
     const storedConvRate = isForeignCurrency && convRate > 0 ? 1 / convRate : 1;
-    const tffFinal = showTFF ? (parseFloat(tff) || 0) : 0;
+    const tffFinal = showTFF ? (parseFloat(tff) || 0) : keptTff;
     const txData = {
       date, code: code.toUpperCase(), name, type,
       quantity: qty, unitPrice: price,
