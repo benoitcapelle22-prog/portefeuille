@@ -40,6 +40,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
   const [step, setStep] = useState<"upload" | "mapping" | "preview">("upload");
   const [report, setReport] = useState<string>("");
   const [importDone, setImportDone] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   const fields = [
     { key: "portfolioCode", label: "Code portefeuille", required: false },
@@ -192,7 +193,10 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
     try {
       if (!file) return;
 
+      // Bloque le bouton dès le clic : un double-clic importerait deux fois
+      setImporting(true);
       const reader = new FileReader();
+      reader.onerror = () => { setError("Lecture du fichier impossible"); setImporting(false); };
       reader.onload = async (event) => {
         const text = event.target?.result as string;
         const lines = text.split("\n").filter((line) => line.trim());
@@ -266,10 +270,12 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
           setFile(null);
           setError("");
         } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
+          const msg = (e as { message?: string })?.message ?? String(e);
           setError("Import échoué: " + msg);
           setReport(validationReport + "\n\n❌ Erreur lors de l'application dans l'app :\n" + msg);
           setImportDone(false);
+        } finally {
+          setImporting(false);
         }
       };
 
@@ -404,7 +410,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => { setOpen(false); resetForm(); }}
+            onClick={() => handleOpenChange(false)}
           >
             {importDone ? "Fermer" : "Annuler"}
           </Button>
@@ -418,7 +424,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
               <Button variant="outline" onClick={() => setStep("upload")}>
                 Retour
               </Button>
-              <Button onClick={handleImport}>Importer</Button>
+              <Button onClick={handleImport} disabled={importing}>{importing ? "Import en cours…" : "Importer"}</Button>
             </>
           )}
 
