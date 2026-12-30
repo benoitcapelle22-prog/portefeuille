@@ -7,7 +7,7 @@ import { ClosedPosition } from "./ClosedPositions";
 import { TransactionDialog } from "./TransactionDialog";
 import { DividendDialog } from "./DividendDialog";
 import { ImportTransactions } from "./ImportTransactions";
-import { TrendingUp, LayoutDashboard, Receipt, Calculator, Download, Upload, HardDrive, PauseCircle, RotateCcw, MoreVertical, RefreshCw, Globe, History, ClipboardList } from "lucide-react";
+import { TrendingUp, LayoutDashboard, Receipt, Calculator, Download, Upload, HardDrive, PauseCircle, RotateCcw, MoreVertical, RefreshCw, Globe, History, ClipboardList, LogOut } from "lucide-react";
 import { NotificationCenter } from "./NotificationCenter";
 import { toast } from "sonner";
 import { confirmDialog } from "./ConfirmDialogHost";
@@ -1668,6 +1668,8 @@ const recalcCashFromDB = async (portfolioId: string) => {
                   <DropdownMenuItem onClick={() => setImportTxOpen(true)} className="gap-2"><Upload className="h-4 w-4" />Importer des transactions</DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onClick={handleResetDatabase} className="gap-2 text-destructive focus:text-destructive"><RotateCcw className="h-4 w-4" />Réinitialiser…</DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => supabase.auth.signOut({ scope: "local" })} className="gap-2"><LogOut className="h-4 w-4" />Se déconnecter</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
 
