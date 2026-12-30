@@ -53,6 +53,7 @@ import { backfillHistoricalPrices } from "../../services/pricesHistory";
 import {
   exportDatabase,
   importDatabase,
+  RestoreError,
   pickAutoBackupFile,
   startAutoBackupToFile,
   stopAutoBackup,
@@ -336,8 +337,10 @@ export function PortfolioLayout() {
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const ok = await confirmDialog({ description: "Importer ce fichier va remplacer toutes les données actuelles.\n\nContinuer ?", confirmLabel: "Importer", variant: "destructive" });
+    const ok = await confirmDialog({ description: "Importer ce fichier va remplacer toutes les données actuelles. Une copie de l'état actuel sera d'abord téléchargée.\n\nContinuer ?", confirmLabel: "Importer", variant: "destructive" });
     if (!ok) { e.target.value = ""; return; }
+    const warnBeforeUnload = (ev: BeforeUnloadEvent) => { ev.preventDefault(); };
+    let toastId: string | number | undefined;
     try {
       const text = await file.text();
       let data: any;
@@ -346,13 +349,19 @@ export function PortfolioLayout() {
         e.target.value = "";
         return;
       }
+      window.addEventListener("beforeunload", warnBeforeUnload);
+      toastId = toast.loading("Import en cours, ne ferme pas cette page…");
       await importDatabase(data);
-      toast.success("Import terminé !");
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+      toast.success("Import terminé !", { id: toastId });
       window.location.reload();
     } catch (err) {
       console.error(err);
-      toast.error("Import impossible.");
+      const intact = !(err instanceof RestoreError) || err.dataIntact;
+      toast.error((err as { message?: string } | null)?.message || "Import impossible.", { id: toastId, duration: intact ? 10000 : Infinity });
+      await refreshData();
     } finally {
+      window.removeEventListener("beforeunload", warnBeforeUnload);
       e.target.value = "";
     }
   };
@@ -1736,4 +1745,4 @@ const recalcCashFromDB = async (portfolioId: string) => {
       </div>
     </PortfolioContext.Provider>
   );
-}
+}
