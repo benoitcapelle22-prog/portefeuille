@@ -73,6 +73,8 @@ export interface FiscalDividend {
   gross: number;
   /** Impôt retenu à l'étranger ; absent s'il n'est pas connu. */
   withheld?: number;
+  /** La retenue n'a pas été indiquée : c'est l'impôt saisi sur le dividende. */
+  withheldGuessed: boolean;
   doubtful: DoubtfulRate[];
 }
 
@@ -95,8 +97,18 @@ export interface FiscalYear {
   ignoredSales: Transaction[];
 }
 
-export const isIncomplete = (d: Pick<FiscalDividend, "country" | "withheld">) =>
-  !d.country || (d.country !== "FR" && d.withheld === undefined);
+/** Société étrangère sans retenue indiquée : tout l'impôt saisi est supposé retenu à l'étranger. */
+export const presumedForeignTax = (tax: number | null | undefined): number | undefined => (tax && tax > 0 ? tax : undefined);
+
+/** Part du brut au-delà de laquelle l'impôt saisi contient sans doute aussi l'impôt français (la Suisse retient 35 %). */
+export const MAX_FOREIGN_SHARE = 0.355;
+
+/** L'impôt saisi, repris comme retenue étrangère, est trop élevé pour n'être qu'étranger. */
+export const isWithheldTooHigh = (d: Pick<FiscalDividend, "gross" | "withheld" | "withheldGuessed">) =>
+  d.withheldGuessed && (d.withheld ?? 0) > d.gross * MAX_FOREIGN_SHARE;
+
+export const isIncomplete = (d: Pick<FiscalDividend, "country" | "gross" | "withheld" | "withheldGuessed">) =>
+  !d.country || (d.country !== "FR" && d.withheld === undefined) || isWithheldTooHigh(d);
 
 const accountName = (p: Portfolio) => p.code || p.name;
 const yearOf = (t: Pick<Transaction, "date">) => Number(toIsoDate(t.date).slice(0, 4));
@@ -183,8 +195,11 @@ export function computeFiscalYear(
       } else if (t.type === "dividende" && yearOf(t) === year) {
         const known = t.taxCountry || countries.get(code);
         const country = known || guessCountry(t.code, t.name, t.currency);
-        const withheld = country === "FR" ? 0 : euros.foreignTax ?? undefined;
-        dividends.push({ ...base, country, countryGuessed: !known && !!country, gross: grossAmount(euros), withheld, doubtful: own });
+        const assumed = country && country !== "FR" && euros.foreignTax == null ? presumedForeignTax(euros.tax) : undefined;
+        const withheld = country === "FR" ? 0 : euros.foreignTax ?? assumed;
+        dividends.push({
+          ...base, country, countryGuessed: !known && !!country, gross: grossAmount(euros), withheld, withheldGuessed: assumed !== undefined, doubtful: own,
+        });
       }
     }
   }

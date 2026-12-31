@@ -96,11 +96,22 @@ describe("dividendes", () => {
   });
 
   it("reprend le pays du titre et distingue une retenue inconnue d'une retenue nulle", () => {
-    const list = [dividend({ taxCountry: "US", foreignTax: 0 }), dividend({ taxCountry: null, foreignTax: null })];
+    const list = [dividend({ taxCountry: "US", foreignTax: 0 }), dividend({ taxCountry: null, foreignTax: null, tax: 0 })];
     const r = computeFiscalYear([account(list)], 2026, table);
     expect(countriesByCode(list).get("AAPL")).toBe("US");
     expect(r.dividends.map(d => [d.country, d.withheld])).toEqual([["US", 0], ["US", undefined]]);
     expect(r.incompleteDividends).toBe(1);
+  });
+
+  it("reprend l'impôt saisi quand la retenue n'est pas indiquée, sauf pour une société française", () => {
+    const run = (extra: Partial<Transaction>, currency: "EUR" | "USD" = "EUR") =>
+      computeFiscalYear([account([dividend(extra)], { currency })], 2026, table).dividends[0];
+    expect(run({ conversionRate: 1, tax: 15 }, "USD")).toMatchObject({ withheld: expect.closeTo(13.5), withheldGuessed: true });
+    expect(run({ taxCountry: "US", foreignTax: 5 })).toMatchObject({ withheld: 5, withheldGuessed: false });
+    expect(run({ taxCountry: "US", foreignTax: 0 })).toMatchObject({ withheld: 0, withheldGuessed: false });
+    expect(run({ taxCountry: "FR" })).toMatchObject({ withheld: 0, withheldGuessed: false });
+    // 45 € sur 90 € : l'impôt français est sans doute compris
+    expect(computeFiscalYear([account([dividend({ tax: 45 })])], 2026, table).incompleteDividends).toBe(1);
   });
 
   it("ne demande pas de retenue étrangère pour une société française", () => {
@@ -110,7 +121,7 @@ describe("dividendes", () => {
 
   it("propose un pays d'après la place boursière, sans écraser un pays indiqué", () => {
     const guessed = computeFiscalYear([account([dividend()])], 2026, table).dividends[0];
-    expect(guessed).toMatchObject({ country: "US", countryGuessed: true, withheld: undefined });
+    expect(guessed).toMatchObject({ country: "US", countryGuessed: true, withheld: expect.closeTo(13.5), withheldGuessed: true });
     const known = computeFiscalYear([account([dividend({ taxCountry: "IE", foreignTax: 0 })])], 2026, table).dividends[0];
     expect(known).toMatchObject({ country: "IE", countryGuessed: false });
   });

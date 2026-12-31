@@ -4,7 +4,7 @@ import { getSetting, setSetting } from "../db";
 import { loadRates } from "../../services/fxHistory";
 import type { RateTable } from "../utils/fx";
 import {
-  COUNTRIES, computeFiscalYear, doubtfulRates, fiscalYears, isIncomplete, taxRegimeOf,
+  COUNTRIES, computeFiscalYear, doubtfulRates, fiscalYears, isIncomplete, isWithheldTooHigh, taxRegimeOf,
   type DoubtfulRate, type FiscalDividend, type FiscalSale, type RateDecision, type RateDecisions,
 } from "../utils/fiscal";
 import { formatCurrency, formatDate, formatNumberRange } from "../utils/format";
@@ -57,7 +57,7 @@ function DividendLine({ dividend: d, showAccount, onComplete }: { dividend: Fisc
     <Line title={<>{d.name || d.code} · {formatDate(d.date)}{showAccount && ` · ${d.account}`}</>}
       amount={d.doubtful.length > 0 ? <ToCheck /> : <>{incomplete && <span className="text-amber-600">À compléter · </span>}{euros(d.gross)}</>}>
       <Row label={<>Brut{d.currency !== "EUR" && `, à ${rateText(d.rate)}`}</>} value={euros(d.gross)} />
-      {d.withheld !== undefined && <Row label="Retenue étrangère" value={euros(d.withheld)} />}
+      {d.withheld !== undefined && <Row label={`Retenue étrangère${d.withheldGuessed ? " (impôt saisi)" : ""}`} value={euros(d.withheld)} />}
       {d.withheld !== undefined && <Row label="Net de retenue étrangère" value={euros(d.gross - d.withheld)} />}
       {d.countryGuessed && (
         <p>
@@ -67,7 +67,9 @@ function DividendLine({ dividend: d, showAccount, onComplete }: { dividend: Fisc
       )}
       {incomplete && (
         <p>
-          {d.country ? "L'impôt retenu à l'étranger n'est pas indiqué." : "Le pays de la société n'est pas indiqué."}
+          {!d.country ? "Le pays de la société n'est pas indiqué."
+            : isWithheldTooHigh(d) ? "Plus de 35 % du brut : l'impôt saisi contient sans doute aussi l'impôt français."
+            : "L'impôt retenu à l'étranger n'est pas indiqué."}
           {onComplete && <button type="button" className="ml-1 text-sm underline" onClick={onComplete}>Compléter</button>}
         </p>
       )}
