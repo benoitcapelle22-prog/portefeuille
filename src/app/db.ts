@@ -37,7 +37,7 @@ export interface Setting {
 // MAPPERS snake_case → camelCase
 // ============================================================
 
-function mapTransaction(row: any): DBTransaction {
+export function mapTransaction(row: any): DBTransaction {
   return {
     id: row.id,
     portfolioId: row.portfolio_id,
@@ -57,7 +57,7 @@ function mapTransaction(row: any): DBTransaction {
   };
 }
 
-function mapPosition(row: any): DBPosition {
+export function mapPosition(row: any): DBPosition {
   return {
     id: row.id,
     portfolioId: row.portfolio_id,
@@ -73,7 +73,7 @@ function mapPosition(row: any): DBPosition {
   };
 }
 
-function mapClosedPosition(row: any): DBClosedPosition {
+export function mapClosedPosition(row: any): DBClosedPosition {
   return {
     id: row.id,
     portfolioId: row.portfolio_id,
@@ -93,7 +93,7 @@ function mapClosedPosition(row: any): DBClosedPosition {
   };
 }
 
-function mapPortfolio(row: any): Portfolio {
+export function mapPortfolio(row: any): Portfolio {
   return {
     id: row.id,
     name: row.name,
@@ -123,8 +123,8 @@ export async function updatePortfoliosOrder(orderedIds: string[]): Promise<void>
   }
 }
 
-export async function createPortfolio(portfolio: Portfolio): Promise<void> {
-  const { error } = await supabase.from('portfolios').insert({
+export function portfolioToRow(portfolio: Portfolio) {
+  return {
     id: portfolio.id,
     name: portfolio.name,
     category: portfolio.category,
@@ -133,7 +133,11 @@ export async function createPortfolio(portfolio: Portfolio): Promise<void> {
     fees: portfolio.fees,
     cash: portfolio.cash ?? 0,
     max_risk_percent: portfolio.maxRiskPercent ?? null,
-  });
+  };
+}
+
+export async function createPortfolio(portfolio: Portfolio): Promise<void> {
+  const { error } = await supabase.from('portfolios').insert(portfolioToRow(portfolio));
   if (error) throw error;
 }
 
@@ -210,9 +214,8 @@ export async function addTransaction(tx: DBTransaction): Promise<void> {
   if (error) throw error;
 }
 
-export async function bulkAddTransactions(txs: DBTransaction[]): Promise<void> {
-  if (txs.length === 0) return;
-  const rows = txs.map(tx => ({
+export function transactionToRow(tx: DBTransaction) {
+  return {
     id: tx.id,
     portfolio_id: tx.portfolioId,
     date: tx.date,
@@ -228,7 +231,12 @@ export async function bulkAddTransactions(txs: DBTransaction[]): Promise<void> {
     tax: tx.tax ?? 0,
     sector: tx.sector,
     portfolio_to_eur_rate: tx.portfolioToEurRate ?? null,
-  }));
+  };
+}
+
+export async function bulkAddTransactions(txs: DBTransaction[]): Promise<void> {
+  if (txs.length === 0) return;
+  const rows = txs.map(transactionToRow);
   const { error } = await supabase.from('transactions').insert(rows);
   if (error) throw error;
 }
@@ -310,9 +318,8 @@ export async function updatePositionManualPrice(portfolioId: string, code: strin
   if (error) throw error;
 }
 
-export async function bulkUpsertPositions(positions: DBPosition[]): Promise<void> {
-  if (positions.length === 0) return;
-  const rows = positions.map(pos => ({
+export function positionToRow(pos: DBPosition) {
+  return {
     id: pos.id ?? crypto.randomUUID(),
     portfolio_id: pos.portfolioId,
     code: pos.code,
@@ -324,7 +331,12 @@ export async function bulkUpsertPositions(positions: DBPosition[]): Promise<void
     stop_loss: pos.stopLoss ?? null,
     manual_current_price: pos.manualCurrentPrice ?? null,
     sector: pos.sector,
-  }));
+  };
+}
+
+export async function bulkUpsertPositions(positions: DBPosition[]): Promise<void> {
+  if (positions.length === 0) return;
+  const rows = positions.map(positionToRow);
   const { error } = await supabase.from('positions').upsert(rows, { onConflict: 'portfolio_id,code' });
   if (error) throw error;
 }
@@ -383,9 +395,8 @@ export async function addClosedPosition(cp: DBClosedPosition): Promise<void> {
   if (error) throw error;
 }
 
-export async function bulkAddClosedPositions(cps: DBClosedPosition[]): Promise<void> {
-  if (cps.length === 0) return;
-  const rows = cps.map(cp => ({
+export function closedPositionToRow(cp: DBClosedPosition) {
+  return {
     id: cp.id ?? crypto.randomUUID(),
     portfolio_id: cp.portfolioId,
     code: cp.code,
@@ -401,7 +412,12 @@ export async function bulkAddClosedPositions(cps: DBClosedPosition[]): Promise<v
     gain_loss_percent: cp.gainLossPercent,
     dividends: cp.dividends ?? 0,
     sector: cp.sector,
-  }));
+  };
+}
+
+export async function bulkAddClosedPositions(cps: DBClosedPosition[]): Promise<void> {
+  if (cps.length === 0) return;
+  const rows = cps.map(closedPositionToRow);
   const { error } = await supabase.from('closed_positions').insert(rows);
   if (error) throw error;
 }
@@ -454,7 +470,7 @@ export async function getAllSettings(): Promise<Setting[]> {
 
 import { SwingPlanEntry } from './components/SwingPlanDialog';
 
-function mapSwingPlan(row: any): SwingPlanEntry {
+export function mapSwingPlan(row: any): SwingPlanEntry {
   return {
     id: row.id,
     date: row.date,
@@ -479,9 +495,8 @@ export async function getSwingPlans(): Promise<SwingPlanEntry[]> {
   return (data ?? []).map(mapSwingPlan);
 }
 
-export async function addSwingPlan(plan: SwingPlanEntry): Promise<void> {
-  const { error } = await supabase.from('swing_plans').insert({
-    id: crypto.randomUUID(),
+export function swingPlanToRow(plan: SwingPlanEntry) {
+  return {
     date: plan.date,
     validity_date: plan.validityDate,
     code: plan.code,
@@ -494,7 +509,11 @@ export async function addSwingPlan(plan: SwingPlanEntry): Promise<void> {
     apd: plan.apd ?? null,
     status: plan.status,
     notes: plan.notes ?? null,
-  });
+  };
+}
+
+export async function addSwingPlan(plan: SwingPlanEntry): Promise<void> {
+  const { error } = await supabase.from('swing_plans').insert({ id: crypto.randomUUID(), ...swingPlanToRow(plan) });
   if (error) throw error;
 }
 
@@ -539,7 +558,7 @@ export async function deleteSwingPlan(id: string): Promise<void> {
 
 import { LTPlanEntry } from './components/LTPlanDialog';
 
-function mapLTPlan(row: any): LTPlanEntry {
+export function mapLTPlan(row: any): LTPlanEntry {
   const n = (v: any) => v != null ? Number(v) : null;
   return {
     id: row.id,
@@ -567,9 +586,8 @@ export async function getLTPlans(): Promise<LTPlanEntry[]> {
   return (data ?? []).map(mapLTPlan);
 }
 
-export async function addLTPlan(plan: LTPlanEntry): Promise<void> {
-  const { error } = await supabase.from('lt_plans').insert({
-    id: crypto.randomUUID(),
+export function ltPlanToRow(plan: LTPlanEntry) {
+  return {
     date: plan.date,
     code: plan.code,
     name: plan.name,
@@ -585,7 +603,11 @@ export async function addLTPlan(plan: LTPlanEntry): Promise<void> {
     buy_zone_3_target: plan.buyZone3Target ?? null,
     close_price: plan.closePrice ?? null,
     purchased_zone: plan.purchasedZone ?? 0,
-  });
+  };
+}
+
+export async function addLTPlan(plan: LTPlanEntry): Promise<void> {
+  const { error } = await supabase.from('lt_plans').insert({ id: crypto.randomUUID(), ...ltPlanToRow(plan) });
   if (error) throw error;
 }
 
