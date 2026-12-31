@@ -38,7 +38,9 @@ Avant l'étape 4, les données restent accessibles comme aujourd'hui.
 
 ## En cas de problème
 
-- **Mot de passe perdu** : supprimer puis recréer l'utilisateur dans Supabase, et
+- **Mot de passe perdu** : cliquer sur « Mot de passe oublié ? » sur la page de
+  connexion. L'adresse du site doit figurer dans Authentication > URL Configuration.
+  Si l'e-mail n'arrive pas : supprimer puis recréer l'utilisateur dans Supabase, et
   relancer `02_autoriser_proprietaire.sql`. Les données ne sont pas liées à l'utilisateur.
 - **Données invisibles après l'étape 4** : relancer `02_autoriser_proprietaire.sql`,
   puis se déconnecter et se reconnecter.
