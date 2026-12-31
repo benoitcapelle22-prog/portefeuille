@@ -27,6 +27,12 @@ function tx(type: Transaction["type"], date: string, quantity: number, unitPrice
 }
 const none = { positions: [], closedPositions: [] };
 
+it("ignore un achat ou une vente de quantité nulle", () => {
+  const { positions, ignoredSales } = replayTransactions([tx("achat", "2024-01-01", 0, 100), tx("vente", "2024-01-02", 0, 100)]);
+  expect(positions).toEqual([]);
+  expect(ignoredSales).toEqual([]);
+});
+
 describe("montants d'une transaction", () => {
   it("inclut frais et TFF dans le coût d'achat, convertit le prix mais pas les frais", () => {
     expect(transactionTotal(tx("achat", "2024-01-01", 10, 100, { conversionRate: 0.5, fees: 5, tff: 3 }))).toBe(508);
@@ -106,7 +112,7 @@ describe("replayTransactions", () => {
     const { positions, closedPositions, ignoredSales } = replayTransactions([tx("achat", "2024-01-01", 10, 100), sale]);
     expect(positions).toMatchObject([{ quantity: 10, totalCost: 1000 }]);
     expect(closedPositions).toEqual([]);
-    expect(ignoredSales).toEqual([sale]);
+    expect(ignoredSales).toEqual([{ ...sale, held: 10 }]);
   });
 
   it("solde une position fractionnée malgré les arrondis (0,1 + 0,2 - 0,3)", () => {

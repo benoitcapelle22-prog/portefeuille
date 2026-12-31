@@ -15,7 +15,7 @@ import type { Position } from "../components/CurrentPositions";
 import type { ClosedPosition } from "../components/ClosedPositions";
 
 /** Tolérance sur les quantités : 0,1 + 0,2 - 0,3 doit solder une position fractionnée. */
-const QUANTITY_TOLERANCE = 1e-6;
+export const QUANTITY_TOLERANCE = 1e-6;
 
 type Amounts = Pick<Transaction, "type" | "quantity" | "unitPrice"> &
   Partial<Pick<Transaction, "conversionRate" | "fees" | "tff" | "tax">>;
@@ -102,11 +102,14 @@ export function compareTransactions(
     || (TYPE_RANK[a.type] ?? 1) - (TYPE_RANK[b.type] ?? 1);
 }
 
+/** Vente refusée au rejeu, avec la quantité détenue à cette date. */
+export type IgnoredSale = Transaction & { held: number };
+
 export interface Replay {
   positions: Position[];
   closedPositions: ClosedPosition[];
   /** Ventes sans quantité suffisante en face : elles ne modifient aucune position. */
-  ignoredSales: Transaction[];
+  ignoredSales: IgnoredSale[];
 }
 
 /**
@@ -116,7 +119,7 @@ export interface Replay {
 export function replayTransactions(transactions: readonly Transaction[], upTo?: string): Replay {
   const open = new Map<string, Position>();
   const closedPositions: ClosedPosition[] = [];
-  const ignoredSales: Transaction[] = [];
+  const ignoredSales: IgnoredSale[] = [];
   const firstPurchaseDate = new Map<string, string>();
   const dividends = new Map<string, Transaction[]>();
 
@@ -133,6 +136,8 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
   for (const t of sorted) {
     const code = normalizeCode(t.code);
     const position = open.get(code);
+    // Une quantité nulle ne change rien et donnerait un PRU indéfini
+    if ((t.type === "achat" || t.type === "vente") && !(t.quantity > 0)) continue;
 
     if (t.type === "achat") {
       const cost = purchaseCost(t);
@@ -154,7 +159,7 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
       }
     } else if (t.type === "vente") {
       if (!position || position.quantity + QUANTITY_TOLERANCE < t.quantity) {
-        ignoredSales.push(t);
+        ignoredSales.push({ ...t, held: position?.quantity ?? 0 });
         continue;
       }
       const totalSale = saleProceeds(t);

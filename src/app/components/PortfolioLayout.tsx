@@ -23,7 +23,6 @@ import {
   deletePortfolio as dbDeletePortfolio,
   addTransaction as dbAddTransaction,
   deleteTransaction as dbDeleteTransaction,
-  deleteTransactionsByPortfolio,
   upsertPosition,
   bulkUpsertPositions,
   deletePositionsByPortfolio,
@@ -74,6 +73,11 @@ import {
   clearAutoBackupSetting,
   loadAutoBackupSetting,
 } from "../utils/backup";
+import {
+  buildImportPlan,
+  describeOversizedSale,
+  findNewOversizedSales,
+} from "../utils/importPlan";
 
 export interface PortfolioData {
   transactions: Transaction[];
@@ -95,7 +99,7 @@ export interface PortfolioContextType {
   handleDeletePortfolio: (id: string) => Promise<void>;
   setCurrentPortfolioId: (id: string) => Promise<void>;
   handleAddTransaction: (transaction: Omit<Transaction, "id">, portfolioId?: string) => Promise<void>;
-  handleImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<void>;
+  handleImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<{ added: number; skipped: number }>;
   handleDeleteTransaction: (id: string) => Promise<void>;
   handleEditTransaction: (updated: Transaction) => Promise<void>;
   findTransaction: (id: string) => Transaction | undefined;
@@ -144,18 +148,6 @@ export function PortfolioLayout() {
   const [backfillLoading, setBackfillLoading] = useState(false);
   const [backfillProgress, setBackfillProgress] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // ============================================================
-  // HELPER : parse date DD/MM/YYYY ou YYYY-MM-DD
-  // ============================================================
-
-  const parseDate = (d: string): number => {
-    if (/^\d{2}\/\d{2}\/\d{4}$/.test(d)) {
-      const [day, month, year] = d.split('/');
-      return new Date(`${year}-${month}-${day}`).getTime();
-    }
-    return new Date(d).getTime();
-  };
 
   // ============================================================
   // CHARGEMENT DES DONNÉES
@@ -496,6 +488,26 @@ export function PortfolioLayout() {
       portfolioId: targetId,
       portfolioToEurRate: eurRate,
     };
+
+    // Contrôle avant toute écriture, sur l'historique lu en base et à la date de la vente :
+    // une vente refusée n'enregistre rien. Une vente antidatée ne doit pas non plus rendre
+    // impossible une vente plus récente.
+    if (newTx.type === "vente") {
+      let before: DBTransaction[];
+      try {
+        before = await getTransactions(targetId);
+      } catch (err) {
+        console.error("Contrôle de la quantité détenue:", err);
+        toast.error("Impossible de vérifier la quantité détenue. La vente n'a pas été enregistrée.");
+        return;
+      }
+      const refused = findNewOversizedSales(before, [...before, newTx]);
+      if (refused.length > 0) {
+        toast.error(`Quantité insuffisante : ${refused.map(describeOversizedSale).join(" ; ")}. Rien n'a été enregistré.`);
+        return;
+      }
+    }
+
     await dbAddTransaction(newTx);
 
     await applyNewTransaction(newTx);
@@ -606,74 +618,38 @@ export function PortfolioLayout() {
     }
   };
 
-  const handleImportTransactions = async (transactions: Omit<Transaction, "id">[]): Promise<void> => {
-    const targetPortfolioId = currentPortfolioId;
-    if (!targetPortfolioId || targetPortfolioId === "ALL") {
-      toast.error("Veuillez sélectionner un portefeuille spécifique avant d'importer.");
-      return;
+  const handleImportTransactions = async (transactions: Omit<Transaction, "id">[]): Promise<{ added: number; skipped: number }> => {
+    const portfolioId = currentPortfolioId;
+    if (!portfolioId || portfolioId === "ALL") {
+      throw new Error("Veuillez sélectionner un portefeuille spécifique avant d'importer.");
     }
 
-    const [existingTxs, existingPos, existingClosed] = await Promise.all([
-      getTransactions(targetPortfolioId),
-      getPositions(targetPortfolioId),
-      getClosedPositions(targetPortfolioId),
+    const [existingTxs, positions, closedPositions] = await Promise.all([
+      getTransactions(portfolioId),
+      getPositions(portfolioId),
+      getClosedPositions(portfolioId),
     ]);
 
-    const allTx: DBTransaction[] = [...existingTxs];
-    const positions: DBPosition[] = [...existingPos];
-    const closedPositions: DBClosedPosition[] = [...existingClosed];
+    // Tout est calculé, et les ventes trop grandes refusées, avant la première écriture
+    const plan = buildImportPlan(portfolioId, transactions, { transactions: existingTxs, positions, closedPositions });
+    const newCash = computeCash(plan.allTransactions);
 
-    const sortedTransactions = [...transactions].sort((a, b) => {
-      const dateDiff = parseDate(a.date) - parseDate(b.date);
-      if (dateDiff !== 0) return dateDiff;
-      if (a.type === "achat" && b.type === "vente") return -1;
-      if (a.type === "vente" && b.type === "achat") return 1;
-      return 0;
-    });
-
-    for (const tx of sortedTransactions) {
-      const newTx: DBTransaction = { ...tx, id: crypto.randomUUID(), portfolioId: targetPortfolioId };
-      allTx.push(newTx);
-      const txCode = (tx.code || "").trim().toUpperCase();
-      const convertedUnitPrice = tx.unitPrice * (tx.conversionRate || 1);
-
-      if (tx.type === "achat") {
-        const idx = positions.findIndex(p => (p.code || "").trim().toUpperCase() === txCode);
-        const totalCost = tx.quantity * convertedUnitPrice + (tx.fees || 0) + (tx.tff || 0);
-        if (idx >= 0) {
-          const pos = positions[idx];
-          const newTotalCost = pos.totalCost + totalCost;
-          const newQuantity = pos.quantity + tx.quantity;
-          positions[idx] = { ...pos, quantity: newQuantity, totalCost: newTotalCost, pru: newTotalCost / newQuantity, currency: tx.currency };
-        } else {
-          positions.push({ id: crypto.randomUUID(), portfolioId: targetPortfolioId, code: tx.code, name: tx.name, quantity: tx.quantity, totalCost, pru: totalCost / tx.quantity, currency: tx.currency, sector: tx.sector });
-        }
-      } else if (tx.type === "vente") {
-        const idx = positions.findIndex(p => (p.code || "").trim().toUpperCase() === txCode);
-        if (idx < 0) { console.warn(`Import: vente ignorée, aucune position pour ${txCode}`); continue; }
-        const pos = positions[idx];
-        if (pos.quantity < tx.quantity) { console.warn(`Import: quantité insuffisante pour ${txCode}`); continue; }
-        const totalSale = tx.quantity * convertedUnitPrice - (tx.fees || 0) - (tx.tff || 0);
-        const totalPurchase = tx.quantity * pos.pru;
-        const gainLoss = totalSale - totalPurchase;
-        const purchaseTx = allTx.filter(t => (t.code || "").trim().toUpperCase() === txCode && t.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-        closedPositions.push({ id: crypto.randomUUID(), portfolioId: targetPortfolioId, code: tx.code, name: tx.name, purchaseDate: purchaseTx?.date || tx.date, saleDate: tx.date, quantity: tx.quantity, pru: pos.pru, totalPurchase, totalSale, averageSalePrice: totalSale / tx.quantity, gainLoss, gainLossPercent: (gainLoss / totalPurchase) * 100, dividends: 0, sector: pos.sector });
-        const newQuantity = pos.quantity - tx.quantity;
-        if (newQuantity === 0) positions.splice(idx, 1);
-        else positions[idx] = { ...pos, quantity: newQuantity, totalCost: pos.totalCost - totalPurchase };
-      }
+    // L'historique n'est jamais effacé. Les transactions sont ajoutées en une seule requête (tout ou rien),
+    // puis le reste en découle : si une étape échoue, relancer le même fichier la termine sans doublon.
+    await bulkAddTransactions(plan.toAdd);
+    try {
+      await bulkUpsertPositions(plan.positions);
+      for (const code of plan.positionCodesToDelete) await dbDeletePosition(portfolioId, code);
+      await bulkAddClosedPositions(plan.closedToAdd);
+      await deleteClosedPositionsByIds(plan.closedIdsToDelete);
+      await dbUpdatePortfolio(portfolioId, { cash: newCash });
+    } catch (err) {
+      console.error("Import interrompu:", err);
+      throw new Error("les transactions sont enregistrées, mais la mise à jour des positions a été interrompue. Relancez l'import du même fichier pour la terminer : aucune ligne ne sera ajoutée en double.");
+    } finally {
+      await refreshData();
     }
-
-    // Recalcul du cash depuis toutes les transactions (existantes + importées)
-
-    await deleteTransactionsByPortfolio(targetPortfolioId);
-    await deletePositionsByPortfolio(targetPortfolioId);
-    await deleteClosedPositionsByPortfolio(targetPortfolioId);
-    await bulkAddTransactions(allTx);
-    await bulkUpsertPositions(positions);
-    await bulkAddClosedPositions(closedPositions);
-    await dbUpdatePortfolio(targetPortfolioId, { cash: newCash });
-    await refreshData();
+    return { added: plan.toAdd.length, skipped: plan.skipped };
   };
 
   // ============================================================
@@ -712,6 +688,16 @@ export function PortfolioLayout() {
     const original = originalPortfolioId
       ? portfolioData[originalPortfolioId].transactions.find(t => t.id === updated.id)
       : undefined;
+
+    // Contrôle avant toute écriture : une vente agrandie au-delà de la quantité détenue est refusée
+    if (updated.type === "vente") {
+      const before = (portfolioData[effectivePortfolioId]?.transactions ?? []).filter(t => t.id !== updated.id);
+      const refused = findNewOversizedSales(before, [...before, updated]).find(o => o.id === updated.id);
+      if (refused) {
+        toast.error(`Modification refusée : ${describeOversizedSale(refused)}. Rien n'a été enregistré.`);
+        return;
+      }
+    }
 
     // Mise à jour Supabase (champs + portfolio_id si changé)
     const patch: Record<string, any> = {

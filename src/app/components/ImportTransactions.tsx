@@ -23,7 +23,7 @@ import { Transaction } from "./TransactionForm";
 import { Alert, AlertDescription } from "./ui/alert";
 
 interface ImportTransactionsProps {
-  onImportTransactions: (transactions: Omit<Transaction, "id">[]) => void | Promise<void>;
+  onImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<{ added: number; skipped: number }>;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
@@ -40,6 +40,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
   const [step, setStep] = useState<"upload" | "mapping" | "preview">("upload");
   const [report, setReport] = useState<string>("");
   const [importDone, setImportDone] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   const fields = [
     { key: "portfolioCode", label: "Code portefeuille", required: false },
@@ -112,7 +113,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
     });
 
     if (lines.length === 0) return "✅ Aucun problème détecté dans le fichier.";
-    return ["⚠️ Rapport de pré-contrôle (informatif uniquement, l'import continue)", ...lines].join("\n");
+    return ["⚠️ Rapport de pré-contrôle du fichier seul (informatif)", ...lines].join("\n");
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -192,7 +193,10 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
     try {
       if (!file) return;
 
+      // Bloque le bouton dès le clic : un double-clic importerait deux fois
+      setImporting(true);
       const reader = new FileReader();
+      reader.onerror = () => { setError("Lecture du fichier impossible"); setImporting(false); };
       reader.onload = async (event) => {
         const text = event.target?.result as string;
         const lines = text.split("\n").filter((line) => line.trim());
@@ -255,21 +259,24 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
         const validationReport = buildValidationReport(sorted);
 
         try {
-          await onImportTransactions(sorted);
+          const { added, skipped } = await onImportTransactions(sorted);
           // Import réussi : afficher le rapport et rester ouvert
           setReport(
             validationReport +
-            "\n\n✅ Import terminé avec succès — " + sorted.length + " transaction(s) importée(s)."
+            "\n\n✅ Import terminé avec succès — " + added + " transaction(s) importée(s)." +
+            (skipped > 0 ? "\n" + skipped + " ligne(s) déjà présente(s) dans le portefeuille, ignorée(s)." : "")
           );
           setImportDone(true);
           setStep("upload");
           setFile(null);
           setError("");
         } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
+          const msg = (e as { message?: string })?.message ?? String(e);
           setError("Import échoué: " + msg);
           setReport(validationReport + "\n\n❌ Erreur lors de l'application dans l'app :\n" + msg);
           setImportDone(false);
+        } finally {
+          setImporting(false);
         }
       };
 
@@ -404,7 +411,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => { setOpen(false); resetForm(); }}
+            onClick={() => handleOpenChange(false)}
           >
             {importDone ? "Fermer" : "Annuler"}
           </Button>
@@ -418,7 +425,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
               <Button variant="outline" onClick={() => setStep("upload")}>
                 Retour
               </Button>
-              <Button onClick={handleImport}>Importer</Button>
+              <Button onClick={handleImport} disabled={importing}>{importing ? "Import en cours…" : "Importer"}</Button>
             </>
           )}
 
