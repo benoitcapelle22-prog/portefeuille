@@ -184,7 +184,14 @@ function backupToRows(data: any, current: Snapshot): Partial<Snapshot> {
     data.portfolios.map((p: any, i: number) => ({ ...portfolioToRow(p), position: ordered ? p.position : i + 1 })),
     byId, 'les portefeuilles',
   );
-  rows.transactions = uniqueBy(data.transactions.map(transactionToRow), byId, 'les transactions');
+  // Ces colonnes peuvent ne pas exister (script supabase/04). Si elles existent, une valeur
+  // absente du fichier doit être effacée, pas conservée.
+  const hasDividendTax = current.transactions.some(r => 'foreign_tax' in r)
+    || data.transactions.some((t: Row) => t.foreignTax != null || t.taxCountry != null);
+  rows.transactions = uniqueBy(data.transactions.map((t: any) => {
+    const { foreign_tax, tax_country, ...row } = transactionToRow(t);
+    return hasDividendTax ? { ...row, foreign_tax: foreign_tax ?? null, tax_country: tax_country ?? null } : row;
+  }), byId, 'les transactions');
   rows.closed_positions = uniqueBy(data.closedPositions.map((c: Row) => closedPositionToRow(withId(c) as any)), byId, 'les positions clôturées');
 
   // Une seule position par (portefeuille, code) : si elle existe déjà, on garde son id
@@ -499,4 +506,4 @@ export async function loadAutoBackupSetting(): Promise<{
     enabled: val === 'true',
     fileHandle: _sessionFileHandle,
   };
-}
+}

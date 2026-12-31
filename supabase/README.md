@@ -36,6 +36,13 @@ Tables : `portfolios`, `transactions`, `positions`, `closed_positions`,
 
 Avant l'étape 4, les données restent accessibles comme aujourd'hui.
 
+## Mise à jour v4.31 : dividendes étrangers
+
+Exécuter `04_retenue_dividendes.sql` dans SQL Editor, d'abord sur PTF-dev, puis sur la base
+réelle au moment de publier. Le script ajoute deux colonnes vides à `transactions`. Tant qu'il
+n'est pas exécuté, l'application fonctionne, mais le pays et la retenue étrangère d'un dividende
+ne sont pas proposés à la saisie.
+
 ## En cas de problème
 
 - **Mot de passe perdu** : cliquer sur « Mot de passe oublié ? » sur la page de
