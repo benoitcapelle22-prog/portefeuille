@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Portfolio } from "../components/PortfolioSelector";
 import type { Transaction } from "../components/TransactionForm";
-import { computeFiscalYear, countriesByCode, doubtfulRates, fiscalYears, taxRegimeOf } from "./fiscal";
+import { computeFiscalYear, countriesByCode, doubtfulRates, fiscalYears, guessCountry, taxRegimeOf } from "./fiscal";
 
 let nextId = 0;
 const tx = (type: Transaction["type"], date: string, quantity: number, unitPrice: number, extra: Partial<Transaction> = {}): Transaction => ({
@@ -106,5 +106,19 @@ describe("dividendes", () => {
   it("ne demande pas de retenue étrangère pour une société française", () => {
     const r = computeFiscalYear([account([dividend({ taxCountry: "FR", foreignTax: null })])], 2026, table);
     expect([r.incompleteDividends, r.withheld]).toEqual([0, 0]);
+  });
+
+  it("propose un pays d'après la place boursière, sans écraser un pays indiqué", () => {
+    const guessed = computeFiscalYear([account([dividend()])], 2026, table).dividends[0];
+    expect(guessed).toMatchObject({ country: "US", countryGuessed: true, withheld: undefined });
+    const known = computeFiscalYear([account([dividend({ taxCountry: "IE", foreignTax: 0 })])], 2026, table).dividends[0];
+    expect(known).toMatchObject({ country: "IE", countryGuessed: false });
+  });
+
+  it("connaît les principales places et exceptions, et se tait dans le doute", () => {
+    const guess = (code: string, name = "", currency = "EUR") => guessCountry(code, name, currency);
+    expect([guess("mc.pa"), guess("SAP.DE"), guess("NESN.SW"), guess("BRK-B", "", "USD")]).toEqual(["FR", "DE", "CH", "US"]);
+    expect([guess("AIR.PA"), guess("STLAP.PA"), guess("ERF.PA"), guess("LIN", "", "USD")]).toEqual(["NL", "NL", "LU", "IE"]);
+    expect([guess("CW8.PA", "Amundi MSCI World UCITS ETF"), guess("APC.F"), guess("LVMH"), guess("")]).toEqual([undefined, undefined, undefined, undefined]);
   });
 });

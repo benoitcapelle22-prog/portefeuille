@@ -9,8 +9,10 @@ export function parseForeignTax(text: string): number | null {
 }
 
 /** Pays du titre et, s'il n'est pas français, part de l'impôt retenue à l'étranger. Facultatif. */
-export function DividendTaxFields({ country, foreignTax, tax, symbol, onCountry, onForeignTax }: {
+export function DividendTaxFields({ country, guessed, foreignTax, tax, symbol, onCountry, onForeignTax }: {
   country: string;
+  /** Pays proposé d'après la place boursière. */
+  guessed: boolean;
   foreignTax: string;
   /** Impôt total saisi au-dessus. */
   tax: number;
@@ -29,6 +31,7 @@ export function DividendTaxFields({ country, foreignTax, tax, symbol, onCountry,
           <option value="">Non précisé</option>
           {Object.entries(COUNTRIES).map(([code, name]) => <option key={code} value={code}>{name}</option>)}
         </select>
+        {guessed && <p className="text-xs text-muted-foreground">Proposé d'après la place boursière, à vérifier.</p>}
       </div>
       {foreign && (
         <div className="space-y-1">

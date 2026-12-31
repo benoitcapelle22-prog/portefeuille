@@ -11,6 +11,7 @@ import { useRateForDate } from "../hooks/useRateForDate";
 import { RateHint } from "./RateHint";
 import { DividendTaxFields, parseForeignTax } from "./DividendTaxFields";
 import { usePortfolio } from "./PortfolioLayout";
+import { guessCountry } from "../utils/fiscal";
 import { formatCurrency } from "../utils/format";
 import { rateToInput, type Currency } from "../utils/fx";
 import { toast } from "sonner";
@@ -87,7 +88,8 @@ export function DividendDialog({
   /** null : pas encore choisi, on propose le pays déjà indiqué pour ce titre. */
   const [chosenCountry, setChosenCountry] = useState<string | null>(null);
   const { countryOf } = usePortfolio();
-  const country = chosenCountry ?? countryOf?.(code) ?? "";
+  const knownCountry = chosenCountry ?? (countryOf?.(code) || null);
+  const country = knownCountry ?? guessCountry(code, name, currency) ?? "";
   const [selectedPortfolioId, setSelectedPortfolioId] = useState<string | undefined>(
     currentPortfolio?.id ?? initialData?.portfolioId
   );
@@ -329,7 +331,7 @@ export function DividendDialog({
             </div>
 
             {countryOf && (
-              <DividendTaxFields country={country} foreignTax={foreignTax} tax={taxVal} symbol={portSymbol}
+              <DividendTaxFields country={country} guessed={knownCountry === null && country !== ""} foreignTax={foreignTax} tax={taxVal} symbol={portSymbol}
                 onCountry={setChosenCountry} onForeignTax={setForeignTax} />
             )}
 

@@ -9,6 +9,7 @@ import { Portfolio } from "./PortfolioSelector";
 import { grossAmount, netDividend } from "../utils/positions";
 import { DividendTaxFields, parseForeignTax } from "./DividendTaxFields";
 import { usePortfolio } from "./PortfolioLayout";
+import { guessCountry } from "../utils/fiscal";
 
 export type DividendRow = {
   id: string;
@@ -119,13 +120,16 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
   const net             = netDividend(amounts);
   const hasValues       = qty > 0 && div > 0;
 
-  const changed = isCreateMode || JSON.stringify(form) !== JSON.stringify(initial);
 
-  const country = form.taxCountry || countryOf?.(form.code) || "";
+  const knownCountry = form.taxCountry ?? (countryOf?.(form.code) || null);
+  const country = knownCountry ?? guessCountry(form.code, form.name, form.currency) ?? "";
   const taxFields = countryOf ? {
     taxCountry: country || null,
     foreignTax: country && country !== "FR" ? parseForeignTax(foreignTax) : null,
   } : {};
+  // Un pays proposé peut être enregistré tel quel
+  const changed = isCreateMode || JSON.stringify(form) !== JSON.stringify(initial)
+    || (!!countryOf && country !== (initial?.taxCountry ?? ""));
 
   const save = async () => {
     setSaving(true);
@@ -250,7 +254,7 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
               />
             </div>
             {countryOf && (
-              <DividendTaxFields country={country} foreignTax={foreignTax} tax={taxVal} symbol={portSymbol}
+              <DividendTaxFields country={country} guessed={knownCountry === null && country !== ""} foreignTax={foreignTax} tax={taxVal} symbol={portSymbol}
                 onCountry={c => set("taxCountry", c)}
                 onForeignTax={text => { setForeignTax(text); set("foreignTax", parseForeignTax(text)); }} />
             )}
