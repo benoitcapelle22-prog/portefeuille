@@ -48,7 +48,7 @@ export interface Portfolio {
   maxRiskPercent?: number; // % risque maximum autorisé (Trading uniquement)
 }
 
-/** Type fiscal du compte, utilisé seulement par la vue « Fiscal France ». */
+/** Type fiscal du compte, utilisé seulement par l'onglet « Fiscal France ». */
 function TaxRegimeField({ id, form, onChange }: {
   id: string;
   form: { name: string; code: string; category: Portfolio["category"]; taxRegime: TaxRegime | "" };
