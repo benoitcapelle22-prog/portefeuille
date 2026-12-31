@@ -171,6 +171,7 @@ export async function getTransactions(portfolioId?: string): Promise<DBTransacti
       .from('transactions')
       .select('*')
       .order('date')
+      .order('id') // ordre stable : sans lui, une ligne peut manquer ou se répéter entre deux pages
       .range(from, from + PAGE_SIZE - 1);
 
     if (portfolioId) query = query.eq('portfolio_id', portfolioId);
@@ -345,11 +346,20 @@ export async function deletePosition(portfolioId: string, code: string): Promise
 // ============================================================
 
 export async function getClosedPositions(portfolioId?: string): Promise<DBClosedPosition[]> {
-  let query = supabase.from('closed_positions').select('*').order('sale_date').limit(100000);
-  if (portfolioId) query = query.eq('portfolio_id', portfolioId);
-  const { data, error } = await query;
-  if (error) throw error;
-  return (data ?? []).map(mapClosedPosition);
+  const PAGE_SIZE = 1000;
+  const allRows: any[] = [];
+
+  while (true) {
+    let query = supabase.from('closed_positions').select('*').order('sale_date').order('id')
+      .range(allRows.length, allRows.length + PAGE_SIZE - 1);
+    if (portfolioId) query = query.eq('portfolio_id', portfolioId);
+    const { data, error } = await query;
+    if (error) throw error;
+    allRows.push(...(data ?? []));
+    if (!data || data.length < PAGE_SIZE) break;
+  }
+
+  return allRows.map(mapClosedPosition);
 }
 
 export async function addClosedPosition(cp: DBClosedPosition): Promise<void> {
@@ -394,6 +404,14 @@ export async function bulkAddClosedPositions(cps: DBClosedPosition[]): Promise<v
   }));
   const { error } = await supabase.from('closed_positions').insert(rows);
   if (error) throw error;
+}
+
+export async function deleteClosedPositionsByIds(ids: string[]): Promise<void> {
+  const CHUNK_SIZE = 100; // par lots, pour ne pas dépasser la longueur d'URL autorisée
+  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+    const { error } = await supabase.from('closed_positions').delete().in('id', ids.slice(i, i + CHUNK_SIZE));
+    if (error) throw error;
+  }
 }
 
 export async function deleteClosedPositionsByPortfolio(portfolioId: string): Promise<void> {

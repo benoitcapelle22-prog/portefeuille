@@ -85,8 +85,8 @@ export function PortfolioSelector({
   const [formData, setFormData] = useState({
     name: "",
     code: "",
-    category: "Trading" as const,
-    currency: "EUR" as const,
+    category: "Trading" as Portfolio["category"],
+    currency: "EUR" as Portfolio["currency"],
     defaultFeesPercent: "0",
     defaultFeesMin: "0",
     defaultTFF: "0",

@@ -8,6 +8,7 @@ import { Portfolio } from "./PortfolioSelector";
 import { Transaction } from "./TransactionForm";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 import { toast } from "sonner";
+import { grossAmount, netDividend } from "../utils/positions";
 
 type Currency = "EUR" | "USD" | "GBP" | "GBX" | "CHF" | "JPY" | "CAD" | "DKK" | "SEK";
 
@@ -163,8 +164,9 @@ export function DividendDialog({
   const taxVal   = evalMathExpr(tax);
 
   const grossInCurrency = qty * div;
-  const grossConverted  = isForeignCurrency ? grossInCurrency * convRate : grossInCurrency;
-  const net             = grossConverted - taxVal;
+  const amounts = { type: "dividende" as const, quantity: qty, unitPrice: div, conversionRate: isForeignCurrency ? convRate : 1, tax: taxVal };
+  const grossConverted  = grossAmount(amounts);
+  const net             = netDividend(amounts);
   const hasValues       = qty > 0 && div > 0;
 
   // ── Soumission ───────────────────────────────────────────────

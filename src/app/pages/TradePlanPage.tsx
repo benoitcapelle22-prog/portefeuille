@@ -1,3 +1,4 @@
+import { swingGain } from "../utils/positions";
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Badge } from "../components/ui/badge";
@@ -189,8 +190,8 @@ function SwingPlanTab() {
   });
 
   const sortedFilteredPlans = [...filteredPlans].sort((a, b) => {
-    const gain = (p: SwingPlanEntry) => p.salePrice != null ? (p.salePrice - p.limitPrice) * p.quantity : -Infinity;
-    const gainPct = (p: SwingPlanEntry) => p.salePrice != null && p.limitPrice > 0 ? (p.salePrice - p.limitPrice) / p.limitPrice * 100 : -Infinity;
+    const gain = (p: SwingPlanEntry) => swingGain(p)?.gain ?? -Infinity;
+    const gainPct = (p: SwingPlanEntry) => swingGain(p)?.percent ?? -Infinity;
     let aVal: any, bVal: any;
     switch (sortKey) {
       case "date":        aVal = a.date;        bVal = b.date;        break;
@@ -336,12 +337,7 @@ function SwingPlanTab() {
                   </Badge>
                 </TableCell>
                 {(() => {
-                  const gain = plan.salePrice != null
-                    ? (plan.salePrice - plan.limitPrice) * plan.quantity
-                    : null;
-                  const gainPct = plan.salePrice != null && plan.limitPrice > 0
-                    ? ((plan.salePrice - plan.limitPrice) / plan.limitPrice) * 100
-                    : null;
+                  const { gain = null, percent: gainPct = null } = swingGain(plan) ?? {};
                   const cls = gain != null ? (gain >= 0 ? "text-positive font-medium" : "text-negative font-medium") : "text-muted-foreground";
                   return (
                     <TableCell className="text-right whitespace-nowrap">

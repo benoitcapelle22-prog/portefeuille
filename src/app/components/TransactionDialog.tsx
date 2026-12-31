@@ -10,6 +10,7 @@ import { Loader2 } from "lucide-react";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 import { toast } from "sonner";
 import { SECTORS } from "./CurrentPositions";
+import { grossAmount, transactionTotal } from "../utils/positions";
 
 export const SECTOR_MAP: Record<string, string> = {
   "Technology": "Tech", "Information Technology": "Tech",
@@ -238,12 +239,16 @@ export function TransactionDialog({
   const price    = parseFloat(unitPrice) || 0;
   const convRate = parseFloat(conversionRate) || 1;
   const feesVal  = parseFloat(fees) || 0;
-  const tffVal   = autoTFF ? (parseFloat(tff) || 0) : 0;
+  // TFF masquée dans ce formulaire (ex. vente importée) : conservée à la modification
+  const keptTff  = isEditMode && type === initialData?.type ? (initialData?.tff || 0) : 0;
+  const tffVal   = showTFF ? (parseFloat(tff) || 0) : keptTff;
+  // Saisi « 1 EUR = ? devise », enregistré « 1 devise = ? portefeuille »
+  const storedConvRate = isForeignCurrency && convRate > 0 ? 1 / convRate : 1;
+  const amounts = { type, quantity: qty, unitPrice: price, conversionRate: storedConvRate, fees: feesVal, tff: tffVal };
 
   const montantBrutDevise    = qty * price;
-  // convRate = "1 EUR = ? devise" → pour convertir devise → EUR on divise
-  const montantBrutConverti  = convRate > 0 ? montantBrutDevise / convRate : montantBrutDevise;
-  const montantTotal = type === "achat" ? montantBrutConverti + feesVal + tffVal : montantBrutConverti - feesVal;
+  const montantBrutConverti  = grossAmount(amounts);
+  const montantTotal = transactionTotal(amounts);
   const pruOuNet = qty > 0 ? montantTotal / qty : 0;
 
   function computeFees() {
@@ -275,14 +280,11 @@ export function TransactionDialog({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!code || !name || !quantity || !unitPrice) { toast.error("Veuillez remplir tous les champs obligatoires"); return; }
-    // PortfolioLayout utilise unitPrice * conversionRate → on stocke l'inverse (1 devise = ? EUR)
-    const storedConvRate = isForeignCurrency && convRate > 0 ? 1 / convRate : 1;
-    const tffFinal = showTFF ? (parseFloat(tff) || 0) : 0;
     const txData = {
       date, code: code.toUpperCase(), name, type,
       quantity: qty, unitPrice: price,
       fees: feesVal,
-      tff: tffFinal,
+      tff: tffVal,
       currency, conversionRate: storedConvRate,
       tax: 0,
       sector: sector || undefined,
@@ -478,9 +480,9 @@ export function TransactionDialog({
                 <span className="text-muted-foreground">Frais</span>
                 <span className="font-medium">{feesVal.toFixed(2)} {portSymbol}</span>
               </div>
-              {showTFF && autoTFF && tffVal > 0 && (
+              {tffVal > 0 && (
                 <div className="flex justify-between">
-                  <span className="text-muted-foreground">TFF +</span>
+                  <span className="text-muted-foreground">TFF {type === "achat" ? "+" : "−"}</span>
                   <span className="font-medium">{tffVal.toFixed(2)} {portSymbol}</span>
                 </div>
               )}
