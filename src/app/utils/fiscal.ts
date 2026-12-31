@@ -222,6 +222,35 @@ export function computeFiscalYear(
   };
 }
 
+export interface CountryDividends {
+  /** Code ISO ; absent si le pays n'est pas connu. */
+  country?: string;
+  dividends: FiscalDividend[];
+  gross: number;
+  /** Absent si aucune retenue du pays n'est connue. */
+  withheld?: number;
+  incomplete: number;
+  /** Dividendes au taux de change douteux : listés, mais pas comptés dans les totaux. */
+  doubtful: number;
+}
+
+/** Totaux par pays, du plus gros brut au plus petit ; le pays inconnu en dernier. */
+export function dividendsByCountry(dividends: FiscalDividend[]): CountryDividends[] {
+  const groups = new Map<string | undefined, FiscalDividend[]>();
+  for (const d of dividends) groups.set(d.country, [...(groups.get(d.country) ?? []), d]);
+  return [...groups].map(([country, list]) => {
+    const paid = list.filter(d => d.doubtful.length === 0);
+    const known = paid.filter(d => d.withheld !== undefined);
+    return {
+      country, dividends: list,
+      gross: paid.reduce((s, d) => s + d.gross, 0),
+      withheld: known.length > 0 || paid.length === 0 ? known.reduce((s, d) => s + d.withheld!, 0) : undefined,
+      incomplete: paid.filter(isIncomplete).length,
+      doubtful: list.length - paid.length,
+    };
+  }).sort((a, b) => Number(!a.country) - Number(!b.country) || b.gross - a.gross);
+}
+
 /** Taux douteux dont dépend l'année, sans doublon : un même achat peut servir à plusieurs ventes. */
 export function doubtfulRates(result: FiscalYear): DoubtfulRate[] {
   const byId = new Map<string, DoubtfulRate>();

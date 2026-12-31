@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Portfolio } from "../components/PortfolioSelector";
 import type { Transaction } from "../components/TransactionForm";
-import { computeFiscalYear, countriesByCode, doubtfulRates, fiscalYears, guessCountry, taxRegimeOf } from "./fiscal";
+import { computeFiscalYear, countriesByCode, dividendsByCountry, doubtfulRates, fiscalYears, guessCountry, taxRegimeOf } from "./fiscal";
 
 let nextId = 0;
 const tx = (type: Transaction["type"], date: string, quantity: number, unitPrice: number, extra: Partial<Transaction> = {}): Transaction => ({
@@ -112,6 +112,20 @@ describe("dividendes", () => {
     expect(run({ taxCountry: "FR" })).toMatchObject({ withheld: 0, withheldGuessed: false });
     // 45 € sur 90 € : l'impôt français est sans doute compris
     expect(computeFiscalYear([account([dividend({ tax: 45 })])], 2026, table).incompleteDividends).toBe(1);
+  });
+
+  it("totalise le brut et la retenue par pays, sans les taux douteux", () => {
+    const list = [
+      dividend({ code: "MC.PA", taxCountry: "FR" }), dividend({ taxCountry: "US", foreignTax: 13.5 }), dividend({ taxCountry: "US", foreignTax: 5 }),
+      dividend({ taxCountry: "US", foreignTax: 5, conversionRate: 0.5 }), dividend({ code: "APC.F", tax: 0, foreignTax: null }),
+    ];
+    const r = computeFiscalYear([account(list)], 2026, table);
+    const groups = dividendsByCountry(r.dividends);
+    expect(groups.map(g => [g.country, g.dividends.length, g.incomplete, g.doubtful])).toEqual([["US", 3, 0, 1], ["FR", 1, 0, 0], [undefined, 1, 1, 0]]);
+    expect(groups.map(g => g.gross)).toEqual([180, 90, 90].map(v => expect.closeTo(v)));
+    expect(groups.map(g => g.withheld)).toEqual([expect.closeTo(18.5), 0, undefined]);
+    expect(groups.reduce((s, g) => s + g.gross, 0)).toBeCloseTo(r.grossDividends);
+    expect(groups.reduce((s, g) => s + (g.withheld ?? 0), 0)).toBeCloseTo(r.withheld);
   });
 
   it("ne demande pas de retenue étrangère pour une société française", () => {

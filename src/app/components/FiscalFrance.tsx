@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { getSetting, setSetting } from "../db";
 import { loadRates } from "../../services/fxHistory";
 import type { RateTable } from "../utils/fx";
 import {
-  COUNTRIES, computeFiscalYear, doubtfulRates, fiscalYears, isIncomplete, isWithheldTooHigh, taxRegimeOf,
-  type DoubtfulRate, type FiscalDividend, type FiscalSale, type RateDecision, type RateDecisions,
+  COUNTRIES, computeFiscalYear, dividendsByCountry, doubtfulRates, fiscalYears, isIncomplete, isWithheldTooHigh, taxRegimeOf,
+  type CountryDividends, type DoubtfulRate, type FiscalDividend, type FiscalSale, type RateDecision, type RateDecisions,
 } from "../utils/fiscal";
 import { formatCurrency, formatDate, formatNumberRange } from "../utils/format";
 import { normalizeCode, toIsoDate } from "../utils/positions";
@@ -74,6 +75,32 @@ function DividendLine({ dividend: d, showAccount, onComplete }: { dividend: Fisc
         </p>
       )}
     </Line>
+  );
+}
+
+/** Pays, brut, retenue : mêmes colonnes pour l'en-tête et chaque pays. */
+const COUNTRY_GRID = "grid grid-cols-[minmax(0,1fr)_5.25rem_5rem] gap-2";
+
+/** Totaux d'un pays ; ses dividendes s'affichent quand on l'ouvre. */
+function CountryBlock({ group, showAccount, onComplete }: { group: CountryDividends; showAccount: boolean; onComplete?: (id: string) => void }) {
+  return (
+    <details className="group/country border-t">
+      <summary className="relative cursor-pointer list-none py-2 pl-4 text-sm [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="absolute left-0 top-3 h-3 w-3 text-muted-foreground transition-transform group-open/country:rotate-90" />
+        <span className={COUNTRY_GRID}>
+          <span className="font-medium">{group.country ? COUNTRIES[group.country] ?? group.country : "Pays non précisé"}</span>
+          <span className="text-right tabular-nums whitespace-nowrap">{euros(group.gross)}</span>
+          <span className="text-right tabular-nums whitespace-nowrap">{group.withheld === undefined ? "?" : euros(group.withheld)}</span>
+        </span>
+        {group.incomplete > 0 && <span className="block text-xs text-amber-600">{group.incomplete} à compléter</span>}
+        {group.doubtful > 0 && <span className="block text-xs text-amber-600">{group.doubtful} à vérifier, non compté{group.doubtful > 1 && "s"}</span>}
+      </summary>
+      <div className="pl-4">
+        {group.dividends.map(d => (
+          <DividendLine key={d.id} dividend={d} showAccount={showAccount} onComplete={onComplete && (() => onComplete(d.id))} />
+        ))}
+      </div>
+    </details>
   );
 }
 
@@ -185,8 +212,6 @@ export function FiscalFrance() {
   const dividendsOut = result.dividends.filter(d => d.doubtful.length > 0).length;
   const showAccount = counted.length > 1;
   const guessed = new Set(result.dividends.filter(d => d.countryGuessed).map(d => normalizeCode(d.code))).size;
-  const byCountry = new Map<string, FiscalDividend[]>();
-  for (const d of result.dividends) byCountry.set(d.country ?? "", [...(byCountry.get(d.country ?? "") ?? []), d]);
 
   return (
     <div className="space-y-4">
@@ -237,21 +262,17 @@ export function FiscalFrance() {
           {!countryOf && result.dividends.length > 0 && (
             <p className="text-xs text-muted-foreground">Pour indiquer le pays et la retenue, exécute d'abord le script Supabase 04_retenue_dividendes.sql.</p>
           )}
-          <details className="mt-3">
-            <summary className="cursor-pointer text-sm">{plural(result.dividends.length, "dividende", "dividendes")}, par pays</summary>
-            {[...byCountry].map(([country, list]) => (
-              <div key={country} className="mt-3">
-                <p className="flex justify-between gap-3 text-sm font-medium pb-1">
-                  <span>{country ? COUNTRIES[country] ?? country : "Pays non précisé"}</span>
-                  <span className="tabular-nums">{euros(list.filter(d => d.doubtful.length === 0).reduce((s, d) => s + d.gross, 0))}</span>
-                </p>
-                {list.map(d => (
-                  <DividendLine key={d.id} dividend={d} showAccount={showAccount}
-                    onComplete={countryOf ? () => editDividend(d.id) : undefined} />
-                ))}
-              </div>
-            ))}
-          </details>
+          {result.dividends.length > 0 && (
+            <div className="mt-3">
+              <p className={`${COUNTRY_GRID} pl-4 pb-1 text-xs text-muted-foreground`}>
+                <span>Par pays</span><span className="text-right">Brut</span><span className="text-right">Retenue</span>
+              </p>
+              {dividendsByCountry(result.dividends).map(c => (
+                <CountryBlock key={c.country ?? ""} group={c} showAccount={showAccount}
+                  onComplete={countryOf ? editDividend : undefined} />
+              ))}
+            </div>
+          )}
         </section>
       </div>
 
