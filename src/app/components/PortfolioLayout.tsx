@@ -53,6 +53,10 @@ import { backfillHistoricalPrices } from "../../services/pricesHistory";
 import {
   exportDatabase,
   importDatabase,
+  RestoreError,
+  getPendingRestore,
+  recoverPendingRestore,
+  discardPendingRestore,
   pickAutoBackupFile,
   startAutoBackupToFile,
   stopAutoBackup,
@@ -208,8 +212,45 @@ export function PortfolioLayout() {
     }
   }, []);
 
+  /** Un import a été coupé (page fermée, plantage) : proposer de remettre les données d'avant. */
+  const offerPendingRestore = async () => {
+    try {
+      const pending = await getPendingRestore();
+      if (!pending) return;
+      const date = new Date(pending.startedAt).toLocaleString("fr-FR", { dateStyle: "long", timeStyle: "short" });
+      const recover = await confirmDialog({
+        title: "Import interrompu",
+        description: `L'import lancé le ${date} ne s'est pas terminé : les données affichées peuvent être incomplètes.\n\nRemettre les données d'avant cet import ? Les modifications faites depuis seront perdues.`,
+        confirmLabel: "Remettre mes données",
+        cancelLabel: "Ne pas remettre",
+      });
+      if (recover) {
+        const toastId = toast.loading("Remise en place des données, ne ferme pas cette page…");
+        try {
+          await recoverPendingRestore();
+          toast.success("Tes données d'avant l'import sont de nouveau en place.", { id: toastId });
+        } catch (err) {
+          console.error(err);
+          toast.error("Remise en place impossible pour l'instant. Rien n'est perdu : recharge la page pour réessayer.", { id: toastId, duration: Infinity });
+        }
+        return;
+      }
+      const discard = await confirmDialog({
+        title: "Garder les données actuelles ?",
+        description: "La question ne sera plus posée. Les données d'avant l'import seront téléchargées dans un fichier.",
+        confirmLabel: "Garder les données actuelles",
+        cancelLabel: "Décider plus tard",
+        variant: "destructive",
+      });
+      if (discard) await discardPendingRestore();
+    } catch (err) {
+      console.error("Erreur vérification import interrompu:", err);
+    }
+  };
+
   useEffect(() => {
     const init = async () => {
+      await offerPendingRestore();
       try {
         await refreshData();
         const savedCurrentId = await getCurrentPortfolioId();
@@ -336,8 +377,10 @@ export function PortfolioLayout() {
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const ok = await confirmDialog({ description: "Importer ce fichier va remplacer toutes les données actuelles.\n\nContinuer ?", confirmLabel: "Importer", variant: "destructive" });
+    const ok = await confirmDialog({ description: "Importer ce fichier va remplacer toutes les données actuelles. Une copie de l'état actuel sera d'abord téléchargée.\n\nContinuer ?", confirmLabel: "Importer", variant: "destructive" });
     if (!ok) { e.target.value = ""; return; }
+    const warnBeforeUnload = (ev: BeforeUnloadEvent) => { ev.preventDefault(); };
+    let toastId: string | number | undefined;
     try {
       const text = await file.text();
       let data: any;
@@ -346,13 +389,19 @@ export function PortfolioLayout() {
         e.target.value = "";
         return;
       }
+      window.addEventListener("beforeunload", warnBeforeUnload);
+      toastId = toast.loading("Import en cours, ne ferme pas cette page…");
       await importDatabase(data);
-      toast.success("Import terminé !");
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+      toast.success("Import terminé !", { id: toastId });
       window.location.reload();
     } catch (err) {
       console.error(err);
-      toast.error("Import impossible.");
+      const intact = !(err instanceof RestoreError) || err.dataIntact;
+      toast.error((err as { message?: string } | null)?.message || "Import impossible.", { id: toastId, duration: intact ? 10000 : Infinity });
+      await refreshData();
     } finally {
+      window.removeEventListener("beforeunload", warnBeforeUnload);
       e.target.value = "";
     }
   };
