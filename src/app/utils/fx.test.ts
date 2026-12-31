@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeCurrency, pairRate, rateOn, rateToInput } from "./fx";
-import { portfolioToEur, replayTransactions, valueCurrentPositions, valuePositionsAt, withFxDetails, buildPortfolioState } from "./positions";
+import { cashBalances, computeCash, exchangeTransactions, isExchange, transactionToEur, transactionTotal, portfolioToEur, replayTransactions, valueCurrentPositions, valuePositionsAt, withFxDetails, buildPortfolioState } from "./positions";
 import { completeImportedRows, datesNeedingRates } from "./importPlan";
 
 const table = { "2024-03-08": { USD: 1.1, GBP: 0.85 }, "2024-12-31": { USD: 1.25, GBP: 0.8 } };
@@ -91,5 +91,43 @@ describe("import CSV", () => {
   it("refuse une devise inconnue ou un taux introuvable", () => {
     expect(() => completeImportedRows([row({ currency: "HKD" })], "EUR", table)).toThrow(/HKD/);
     expect(() => completeImportedRows([row({ date: "2020-01-02" })], "EUR", table)).toThrow(/USD du 2020-01-02/);
+  });
+});
+
+describe("soldes par devise", () => {
+  const settings = { currency: "EUR", cashByCurrencySince: "2024-01-01" };
+  const cash = (type: string, amount: number, currency: string, conversionRate = 1, date = "2024-02-01") =>
+    buy({ type, code: "CASH", quantity: 1, unitPrice: amount, currency, conversionRate, date });
+  const rounded = (txs: any[], s: any = settings, upTo?: string) =>
+    Object.fromEntries(cashBalances(txs, s, upTo).map(b => [b.currency, Math.round(b.cash * 100) / 100]));
+
+  it("règle achats, ventes et dividendes dans la devise du titre, frais et impôt compris", () => {
+    const change = exchangeTransactions({ date: "2024-02-02", from: "EUR", sold: 1000, to: "USD", bought: 1100 }, "EUR", 1);
+    const txs = [cash("depot", 5000, "EUR"), ...change, buy({ fees: 10 }),
+      buy({ type: "dividende", quantity: 10, unitPrice: 1, tax: 2, date: "2024-05-01", conversionRate: 0.8 })] as any[];
+    // 1100 - (1000 + 10 € à 1,10) + (10 - 2 € à 1,25)
+    expect(rounded(txs)).toEqual({ EUR: 4000, USD: 96.5 });
+    expect(rounded(txs, settings, "2024-02-02")).toEqual({ EUR: 4000, USD: 1100 });
+  });
+  it("convertit tout quand le compte n'a pas de soldes par devise, et avant leur activation", () => {
+    const txs = [cash("depot", 5000, "EUR"), buy()];
+    expect(rounded(txs, { currency: "EUR" })).toEqual({ EUR: 4090.91 });
+    expect(rounded(txs, { currency: "EUR", cashByCurrencySince: "2024-06-01" })).toEqual({ EUR: 4090.91 });
+    expect(rounded([buy()], { currency: "EUR" }).EUR).toBeCloseTo(computeCash([buy()]), 2);
+  });
+  it("tient les pence de Londres dans le solde en livres", () => {
+    expect(rounded([buy({ quantity: 100, unitPrice: 75, currency: "GBX", conversionRate: 0.0125 })])).toEqual({ EUR: 0, GBP: -75 });
+  });
+  it("un change garde la même valeur des deux côtés, au taux obtenu", () => {
+    const rows = exchangeTransactions({ date: "2024-02-02", from: "USD", sold: 100, to: "GBP", bought: 78 }, "EUR", 0.9) as any[];
+    expect(rows.every(isExchange)).toBe(true);
+    expect(rows[0].code).toBe(rows[1].code);
+    expect(computeCash(rows)).toBeCloseTo(0);
+    expect(rounded(rows)).toEqual({ EUR: 0, USD: -100, GBP: 78 });
+  });
+  it("un dépôt en devise vaut son montant converti, y compris en vue consolidée", () => {
+    const deposit = cash("depot", 100, "USD", 0.8);
+    expect(computeCash([deposit])).toBeCloseTo(80);
+    expect(transactionTotal(transactionToEur(cash("depot", 100, "USD"), 0.8))).toBeCloseTo(80);
   });
 });

@@ -26,6 +26,11 @@ export interface PortfolioFees {
   defaultFeesPercent: number; // Pourcentage des frais
   defaultFeesMin: number; // Minimum des frais
   defaultTFF: number;
+  /**
+   * Date à partir de laquelle le compte garde un solde par devise (absente : tout est converti).
+   * Rangée ici car cette colonne JSON accepte un nouveau réglage sans modifier la base.
+   */
+  cashByCurrencySince?: string;
 }
 
 export interface Portfolio {
@@ -38,6 +43,43 @@ export interface Portfolio {
   position?: number;
   cash?: number; // Liquidités disponibles
   maxRiskPercent?: number; // % risque maximum autorisé (Trading uniquement)
+}
+
+/** Active les soldes par devise d'un compte, à partir d'une date. */
+function CashByCurrencyField({ id, since, onChange }: { id: string; since: string; onChange: (since: string) => void }) {
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      <label htmlFor={id} className="flex items-center gap-2 text-sm font-medium">
+        <input
+          id={id}
+          type="checkbox"
+          checked={!!since}
+          onChange={(e) => onChange(e.target.checked ? new Date().toISOString().split("T")[0] : "")}
+        />
+        Garder un solde par devise
+      </label>
+      <p className="text-xs text-muted-foreground">
+        À cocher si le courtier garde des dollars ou d'autres devises sur ce compte. Achats, ventes et dividendes
+        sont alors réglés dans la devise du titre.
+      </p>
+      {since && (
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-since`} className="text-xs">À partir du</Label>
+          <Input
+            id={`${id}-since`}
+            type="date"
+            value={since}
+            onChange={(e) => { if (e.target.value) onChange(e.target.value); }}
+            className="w-40"
+          />
+          <p className="text-xs text-muted-foreground">
+            Avant cette date, tout reste converti. Si tu détenais déjà des devises, saisis un change à cette date
+            dans « Liquidités ».
+          </p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface PortfolioSelectorProps {
@@ -91,6 +133,7 @@ export function PortfolioSelector({
     defaultFeesMin: "0",
     defaultTFF: "0",
     maxRiskPercent: "1",
+    cashByCurrencySince: "",
   });
 
   const currentPortfolio = portfolios?.find(p => p.id === currentPortfolioId);
@@ -105,6 +148,7 @@ export function PortfolioSelector({
       defaultFeesMin: "0",
       defaultTFF: "0",
       maxRiskPercent: "1",
+      cashByCurrencySince: "",
     });
   };
 
@@ -119,6 +163,7 @@ export function PortfolioSelector({
         defaultFeesMin: (currentPortfolio.fees.defaultFeesMin ?? 0).toString(),
         defaultTFF: (currentPortfolio.fees.defaultTFF ?? 0).toString(),
         maxRiskPercent: (currentPortfolio.maxRiskPercent ?? 1).toString(),
+        cashByCurrencySince: currentPortfolio.fees.cashByCurrencySince ?? "",
       });
     }
   };
@@ -136,6 +181,7 @@ export function PortfolioSelector({
         defaultFeesMin: (portfolio.fees.defaultFeesMin ?? 0).toString(),
         defaultTFF: (portfolio.fees.defaultTFF ?? 0).toString(),
         maxRiskPercent: (portfolio.maxRiskPercent ?? 1).toString(),
+        cashByCurrencySince: portfolio.fees.cashByCurrencySince ?? "",
       });
       setIsListDialogOpen(false);
       setIsEditDialogOpen(true);
@@ -172,6 +218,7 @@ export function PortfolioSelector({
         defaultFeesPercent: parseFloat(formData.defaultFeesPercent) || 0,
         defaultFeesMin: parseFloat(formData.defaultFeesMin) || 0,
         defaultTFF: parseFloat(formData.defaultTFF) || 0,
+        ...(formData.cashByCurrencySince ? { cashByCurrencySince: formData.cashByCurrencySince } : {}),
       },
       maxRiskPercent: formData.category === "Trading" ? (parseFloat(formData.maxRiskPercent) || 1) : undefined,
     });
@@ -195,6 +242,7 @@ export function PortfolioSelector({
         defaultFeesPercent: parseFloat(formData.defaultFeesPercent) || 0,
         defaultFeesMin: parseFloat(formData.defaultFeesMin) || 0,
         defaultTFF: parseFloat(formData.defaultTFF) || 0,
+        ...(formData.cashByCurrencySince ? { cashByCurrencySince: formData.cashByCurrencySince } : {}),
       },
       maxRiskPercent: formData.category === "Trading" ? (parseFloat(formData.maxRiskPercent) || 1) : undefined,
     });
@@ -369,6 +417,12 @@ export function PortfolioSelector({
                 )}
               </div>
             </div>
+
+            <CashByCurrencyField
+              id="create-cash-by-currency"
+              since={formData.cashByCurrencySince}
+              onChange={(cashByCurrencySince) => setFormData({ ...formData, cashByCurrencySince })}
+            />
 
             {formData.category === "Trading" && (
               <div className="space-y-2">
@@ -609,6 +663,12 @@ export function PortfolioSelector({
                     )}
                   </div>
                 </div>
+
+                <CashByCurrencyField
+                  id="edit-cash-by-currency"
+                  since={formData.cashByCurrencySince}
+                  onChange={(cashByCurrencySince) => setFormData({ ...formData, cashByCurrencySince })}
+                />
 
                 {formData.category === "Trading" && (
                   <div className="space-y-2">

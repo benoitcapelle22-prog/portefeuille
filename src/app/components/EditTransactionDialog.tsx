@@ -159,7 +159,7 @@ export function EditTransactionDialog({ open, onOpenChange, transaction, portfol
             <Label>Taux de conversion</Label>
             <Input
               type="number"
-              step="0.0001"
+              step="any"
               value={form.conversionRate}
               onChange={e => set("conversionRate", Number(e.target.value))}
             />

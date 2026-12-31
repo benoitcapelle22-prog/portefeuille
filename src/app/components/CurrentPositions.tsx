@@ -18,8 +18,6 @@ import { Card, CardContent } from "./ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-import { Label } from "./ui/label";
-import { toast } from "sonner";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import {
   MoreHorizontal,
@@ -27,7 +25,6 @@ import {
   X,
   Wallet,
   Plus,
-  Minus,
   Eye,
   EyeOff,
   ChevronUp,
@@ -39,16 +36,8 @@ import { Transaction } from "./TransactionForm";
 import { ClosedPosition } from "./ClosedPositions";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 import { FxGain } from "./FxGain";
+import { CashDialog, type CashOperation } from "./CashDialog";
 import { convertCurrency } from "../utils/positions";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "./ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useQuotes } from "../hooks/useQuotes";
@@ -106,7 +95,11 @@ interface CurrentPositionsProps {
   cash?: number;
   /** Liquidités à une date passée, dans la devise affichée. */
   cashAt?: (date: string) => number;
-  onUpdateCash?: (amount: number, type: "deposit" | "withdrawal" | "fees" | "interests", date: string) => void;
+  /** Soldes par devise, aujourd'hui ou à une date passée. */
+  cashBalancesAt?: (date?: string) => { currency: string; cash: number }[];
+  /** Le compte affiché garde un solde par devise. */
+  cashByCurrency?: boolean;
+  onUpdateCash?: (operation: CashOperation) => Promise<boolean>;
   portfolioCategory?: string;
   onUpdateStopLoss?: (code: string, stopLoss: number | undefined) => void;
   onUpdateSector?: (code: string, sector: string | undefined) => void;
@@ -166,6 +159,8 @@ export function CurrentPositions({
   transactions,
   cash = 0,
   cashAt,
+  cashBalancesAt,
+  cashByCurrency = false,
   onUpdateCash,
   portfolioCategory,
   onUpdateStopLoss,
@@ -181,10 +176,6 @@ export function CurrentPositions({
 }: CurrentPositionsProps) {
   const [searchFilter, setSearchFilter] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [isDialogOpen, setIsDialogOpen] = useState(false);
-  const [amount, setAmount] = useState("");
-  const [type, setType] = useState<"deposit" | "withdrawal" | "fees" | "interests">("deposit");
-  const [date, setDate] = useState(new Date().toISOString().split("T")[0]);
   const [showSector, setShowSector] = useState(false);
   const [showCurrency, setShowCurrency] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("code");
@@ -401,15 +392,9 @@ export function CurrentPositions({
       : 0;
   const totalRiskPercent = totalPortfolio > 0 ? (totalRisk / totalPortfolio) * 100 : 0;
 
-  const handleSubmit = () => {
-    if (!onUpdateCash) return;
-    const amountValue = parseFloat(amount);
-    if (Number.isNaN(amountValue) || amountValue <= 0) { toast.error("Veuillez saisir un montant valide"); return; }
-    if ((type === "withdrawal" || type === "fees") && amountValue > cash) { toast.error("Montant insuffisant dans les liquidités"); return; }
-    onUpdateCash(amountValue, type, date);
-    setAmount("");
-    setIsDialogOpen(false);
-  };
+  // Détail par devise, dès qu'une autre devise que celle affichée est détenue
+  const balances = cashBalancesAt?.(validDate ?? undefined) ?? [];
+  const showBalances = balances.some(b => b.currency !== portfolioCurrency);
 
   const hasPortfolioCodeColumn = positionsWithPrices.some((p) => p.portfolioCode);
 
@@ -789,85 +774,29 @@ export function CurrentPositions({
                       <Wallet className="h-4 w-4" />
                       Liquidités
                       {onUpdateCash && (
-                        <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
-                          <DialogTrigger asChild>
-                            <Button variant="ghost" size="sm" className="h-6 w-6 p-0 ml-1">
-                              <MoreHorizontal className="h-4 w-4" />
-                            </Button>
-                          </DialogTrigger>
-                          <DialogContent>
-                            <DialogHeader>
-                              <DialogTitle>Gérer les liquidités</DialogTitle>
-                              <DialogDescription>Effectuez un dépôt ou un retrait de liquidités</DialogDescription>
-                            </DialogHeader>
-                            <div className="space-y-4 py-4">
-                              <div className="space-y-2">
-                                <Label htmlFor="cash-date">Date</Label>
-                                <Input id="cash-date" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-                              </div>
-                              <div className="space-y-2">
-                                <Label htmlFor="cash-type">Type d'opération</Label>
-                                <Select value={type} onValueChange={(v: "deposit" | "withdrawal" | "fees" | "interests") => setType(v)}>
-                                  <SelectTrigger id="cash-type"><SelectValue /></SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="deposit">
-                                      <div className="flex items-center gap-2">
-                                        <Plus className="h-4 w-4 text-positive" />Dépôt
-                                      </div>
-                                    </SelectItem>
-                                    <SelectItem value="withdrawal">
-                                      <div className="flex items-center gap-2">
-                                        <Minus className="h-4 w-4 text-orange-600" />Retrait
-                                      </div>
-                                    </SelectItem>
-                                    <SelectItem value="fees">
-                                      <div className="flex items-center gap-2">
-                                        <Minus className="h-4 w-4 text-negative" />Frais
-                                      </div>
-                                    </SelectItem>
-                                    <SelectItem value="interests">
-                                      <div className="flex items-center gap-2">
-                                        <Plus className="h-4 w-4 text-teal-600" />Intérêts
-                                      </div>
-                                    </SelectItem>
-                                  </SelectContent>
-                                </Select>
-                              </div>
-                              <div className="space-y-2">
-                                <Label htmlFor="cash-amount">Montant ({portfolioCurrency})</Label>
-                                <Input
-                                  id="cash-amount"
-                                  type="number"
-                                  step="0.01"
-                                  placeholder="0.00"
-                                  value={amount}
-                                  onChange={(e) => setAmount(e.target.value)}
-                                />
-                              </div>
-                              <div className="text-sm text-muted-foreground">
-                                Liquidités actuelles: <span className="font-medium">{formatCurrency(cash, portfolioCurrency)}</span>
-                                <br />
-                                Après opération:{" "}
-                                <span className={`font-medium ${type === "deposit" || type === "interests" ? "text-positive" : "text-negative"}`}>
-                                  {formatCurrency(
-                                    type === "deposit" || type === "interests" ? cash + (parseFloat(amount) || 0) : cash - (parseFloat(amount) || 0),
-                                    portfolioCurrency
-                                  )}
-                                </span>
-                              </div>
-                            </div>
-                            <DialogFooter>
-                              <Button variant="outline" onClick={() => setIsDialogOpen(false)}>Annuler</Button>
-                              <Button onClick={handleSubmit}>{{ deposit: "Déposer", withdrawal: "Retirer", fees: "Enregistrer frais", interests: "Enregistrer intérêts" }[type]}</Button>
-                            </DialogFooter>
-                          </DialogContent>
-                        </Dialog>
+                        <CashDialog
+                          balances={cashBalancesAt?.() ?? [{ currency: portfolioCurrency, cash }]}
+                          portfolioCurrency={portfolioCurrency}
+                          byCurrency={cashByCurrency}
+                          onSubmit={onUpdateCash}
+                        />
                       )}
                     </div>
                   </TableCell>
                   <TableCell className="text-right font-medium">-</TableCell>{/* Montant d'entrée */}
                   <TableCell className="text-right font-medium">-</TableCell>{/* Cours actuel */}
-                  <TableCell className="text-right font-medium text-blue-600">{formatCurrency(displayCash, portfolioCurrency)}</TableCell>
+                  <TableCell className="text-right font-medium text-blue-600">
+                    {formatCurrency(displayCash, portfolioCurrency)}
+                    {showBalances && balances.map(b => (
+                      <div
+                        key={b.currency}
+                        className={`text-xs font-normal whitespace-nowrap ${b.cash < -0.005 ? "text-negative" : "text-muted-foreground"}`}
+                        title={b.cash < -0.005 ? "Solde négatif : il manque sans doute une opération de change ou un dépôt" : undefined}
+                      >
+                        {formatCurrencyUtil(b.cash, b.currency)}
+                      </div>
+                    ))}
+                  </TableCell>
                   {portfolioCategory === "LT" && (
                     <TableCell className="text-right text-muted-foreground text-sm">
                       {totalPortfolio > 0 ? `${((displayCash / totalPortfolio) * 100).toFixed(1)}%` : "-"}

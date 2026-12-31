@@ -10,10 +10,11 @@ import { Loader2 } from "lucide-react";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 import { useRateForDate } from "../hooks/useRateForDate";
 import { RateHint } from "./RateHint";
+import { formatCurrency } from "../utils/format";
 import { normalizeCurrency, rateToInput, type Currency } from "../utils/fx";
 import { toast } from "sonner";
 import { SECTORS } from "./CurrentPositions";
-import { grossAmount, transactionTotal } from "../utils/positions";
+import { grossAmount, settlementCurrency, transactionTotal } from "../utils/positions";
 
 export const SECTOR_MAP: Record<string, string> = {
   "Technology": "Tech", "Information Technology": "Tech",
@@ -247,6 +248,9 @@ export function TransactionDialog({
   const montantBrutDevise    = qty * price;
   const montantBrutConverti  = grossAmount(amounts);
   const montantTotal = transactionTotal(amounts);
+  // Compte à soldes par devise : ce qui sort ou entre dans le solde de la devise du titre
+  const settledIn = settlementCurrency({ date, currency }, { currency: portfolioCurrency, cashByCurrencySince: effectivePortfolio?.fees?.cashByCurrencySince });
+  const convertedToSettled = (amount: number) => amount / storedConvRate / (currency === "GBX" ? 100 : 1);
   const pruOuNet = qty > 0 ? montantTotal / qty : 0;
 
   function computeFees() {
@@ -475,6 +479,12 @@ export function TransactionDialog({
                     <span className="font-medium">{montantBrutConverti.toFixed(2)} {portSymbol}</span>
                   </div>
                 </>
+              )}
+              {settledIn !== portfolioCurrency && hasValues && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Solde {settledIn} {type === "achat" ? "débité" : "crédité"}</span>
+                  <span className="font-medium">{formatCurrency(convertedToSettled(montantTotal), settledIn)}</span>
+                </div>
               )}
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Frais</span>
