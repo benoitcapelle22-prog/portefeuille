@@ -6,7 +6,6 @@ import { TransactionHistory } from "../components/TransactionHistory";
 import { DividendsHistory } from "../components/DividendsHistory";
 import { usePortfolio } from "../components/PortfolioLayout";
 import { TabNav } from "../components/TabNav";
-import { useExchangeRates } from "../hooks/useExchangeRates";
 
 export function TransactionsPage() {
   const {
@@ -14,6 +13,9 @@ export function TransactionsPage() {
     currentPortfolio,
     handleDeleteTransaction,
     handleEditTransaction,
+    findTransaction,
+    currentCash,
+    cashAt,
     handlePositionAction,
     handleUpdateCash,
     handleUpdateStopLoss,
@@ -38,21 +40,11 @@ export function TransactionsPage() {
     refreshData();
   }, [currentPortfolioId]);
 
-  const { getConversionRate } = useExchangeRates();
-
   const isConsolidatedView = currentPortfolioId === "ALL";
   const displayCurrency = isConsolidatedView ? "EUR" : currentPortfolio?.currency;
   const hasAnyTradingPortfolio = isConsolidatedView
     ? portfolios.some(p => p.category === "Trading")
     : currentPortfolio?.category === "Trading";
-  // Vue consolidée : cash de chaque portefeuille converti en EUR
-  const totalCashConsolidated = isConsolidatedView
-    ? portfolios.reduce((sum, p) => {
-        const rate = getConversionRate(p.currency); // 1 EUR = ? devise
-        return sum + (p.cash || 0) / rate;
-      }, 0)
-    : (currentPortfolio?.cash || 0);
-
   const tabs = [
     { key: "positions",  label: "Positions en cours", icon: Briefcase, iconClass: "text-blue-500" },
     { key: "cloturees",  label: "Pos. clôturées",     icon: Archive,   iconClass: "text-amber-500" },
@@ -70,7 +62,8 @@ export function TransactionsPage() {
           portfolioCurrency={displayCurrency}
           onAction={handlePositionAction}
           transactions={currentData.transactions}
-          cash={totalCashConsolidated}
+          cash={currentCash}
+          cashAt={cashAt}
           onUpdateCash={handleUpdateCash}
           portfolioCategory={hasAnyTradingPortfolio ? "Trading" : currentPortfolio?.category}
           onUpdateStopLoss={handleUpdateStopLoss}
@@ -98,6 +91,9 @@ export function TransactionsPage() {
           portfolioCurrency={displayCurrency}
           onNewDividend={() => { setDialogInitialData({ type: "dividende" }); setDialogOpen(true); }}
           onDeleteDividend={handleDeleteTransaction}
+          onEditDividend={handleEditTransaction}
+          findTransaction={findTransaction}
+          portfolios={portfolios}
         />
       )}
 
@@ -106,6 +102,7 @@ export function TransactionsPage() {
           transactions={currentData.transactions}
           onDeleteTransaction={handleDeleteTransaction}
           onEditTransaction={handleEditTransaction}
+          findTransaction={findTransaction}
           portfolioCurrency={displayCurrency}
           portfolios={portfolios}
           currentPortfolio={currentPortfolio}

@@ -11,12 +11,15 @@ import { TransactionDialog } from "./TransactionDialog";
 import { DividendDialog } from "./DividendDialog";
 import { Portfolio } from "./PortfolioSelector";
 import * as XLSX from "xlsx";
+import { transactionTotal } from "../utils/positions";
 import { formatCurrency as formatCurrencyUtil, formatCurrencyRange, formatDate as formatDateUtil } from "../utils/format";
 
 interface TransactionHistoryProps {
   transactions: Transaction[];
   onDeleteTransaction?: (id: string) => void;
   onEditTransaction?: (updated: Transaction) => Promise<void>;
+  /** Transaction telle qu'enregistrée, dans la devise de son portefeuille. */
+  findTransaction?: (id: string) => Transaction | undefined;
   portfolioCurrency?: string;
   portfolios?: Portfolio[];
   currentPortfolio?: Portfolio;
@@ -59,6 +62,7 @@ export function TransactionHistory({
   transactions,
   onDeleteTransaction,
   onEditTransaction,
+  findTransaction,
   portfolioCurrency = "EUR",
   portfolios,
   currentPortfolio,
@@ -91,17 +95,7 @@ export function TransactionHistory({
 
   const formatDate = (dateStr: string) => formatDateUtil(dateStr);
 
-  const getTotal = (transaction: Transaction) => {
-    const rate = transaction.conversionRate || 1;
-    const gross = transaction.quantity * transaction.unitPrice * rate;
-    switch (transaction.type) {
-      case "vente":     return gross - (transaction.fees || 0);
-      case "dividende": return gross - ((transaction as any).tax || 0);
-      case "depot": case "retrait": case "frais": case "interets":
-        return transaction.unitPrice;
-      default:          return gross + (transaction.fees || 0) + (transaction.tff || 0);
-    }
-  };
+  const getTotal = transactionTotal;
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -207,7 +201,7 @@ export function TransactionHistory({
       Devise: t.currency,
       "Taux de change": t.conversionRate,
       Frais: t.fees,
-      TFF: t.type === "vente" ? 0 : t.tff,
+      TFF: t.tff,
       Total: getTotal(t),
     }));
 
@@ -248,8 +242,10 @@ export function TransactionHistory({
     }
   };
 
-  const openEdit = (tx: Transaction) => {
-    const portfolioId = (tx as any).portfolioId ?? currentPortfolioId ?? undefined;
+  const openEdit = (row: Transaction) => {
+    // En vue consolidée, `row` est converti en EUR : on édite la transaction enregistrée.
+    const tx = findTransaction?.(row.id) ?? row;
+    const portfolioId = tx.portfolioId ?? currentPortfolioId ?? undefined;
 
     if (tx.type === "achat" || tx.type === "vente") {
       setTxDialogData({
@@ -425,7 +421,7 @@ export function TransactionHistory({
                         </TableCell>
                         <TableCell>{transaction.currency}</TableCell>
                         <TableCell className="text-right">{formatCurrency(transaction.fees)}</TableCell>
-                        <TableCell className="text-right">{transaction.type === "vente" ? "-" : formatCurrency(transaction.tff)}</TableCell>
+                        <TableCell className="text-right">{transaction.type === "vente" && !transaction.tff ? "-" : formatCurrency(transaction.tff)}</TableCell>
                         <TableCell className="text-right">{formatCurrency(getTotal(transaction))}</TableCell>
                         <TableCell className="text-right">
                           <div className="inline-flex items-center gap-1">

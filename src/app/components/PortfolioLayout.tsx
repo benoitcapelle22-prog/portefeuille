@@ -23,7 +23,6 @@ import {
   deletePortfolio as dbDeletePortfolio,
   addTransaction as dbAddTransaction,
   deleteTransaction as dbDeleteTransaction,
-  deleteTransactionsByPortfolio,
   upsertPosition,
   bulkUpsertPositions,
   deletePositionsByPortfolio,
@@ -31,6 +30,7 @@ import {
   addClosedPosition,
   bulkAddClosedPositions,
   deleteClosedPositionsByPortfolio,
+  deleteClosedPositionsByIds,
   getCurrentPortfolioId,
   setCurrentPortfolioId as saveCurrentPortfolioId,
   updatePortfolio,
@@ -51,8 +51,21 @@ import { useExchangeRates } from "../hooks/useExchangeRates";
 import { useQuotes } from "../hooks/useQuotes";
 import { backfillHistoricalPrices } from "../../services/pricesHistory";
 import {
+  buildPortfolioState,
+  compareTransactions,
+  computeCash,
+  normalizeCode,
+  portfolioToEur,
+  totalCash,
+  type PortfolioState,
+} from "../utils/positions";
+import {
   exportDatabase,
   importDatabase,
+  RestoreError,
+  getPendingRestore,
+  recoverPendingRestore,
+  discardPendingRestore,
   pickAutoBackupFile,
   startAutoBackupToFile,
   stopAutoBackup,
@@ -60,6 +73,11 @@ import {
   clearAutoBackupSetting,
   loadAutoBackupSetting,
 } from "../utils/backup";
+import {
+  buildImportPlan,
+  describeOversizedSale,
+  findNewOversizedSales,
+} from "../utils/importPlan";
 
 export interface PortfolioData {
   transactions: Transaction[];
@@ -72,16 +90,21 @@ export interface PortfolioContextType {
   currentPortfolioId: string | null;
   currentPortfolio: Portfolio | undefined;
   currentData: PortfolioData;
+  /** Liquidités du portefeuille affiché ; en EUR dans la vue consolidée. */
+  currentCash: number;
+  /** Mêmes liquidités, arrêtées à une date incluse. */
+  cashAt: (date: string) => number;
   handleCreatePortfolio: (portfolio: Omit<Portfolio, "id">) => Promise<void>;
   handleUpdatePortfolio: (id: string, portfolio: Omit<Portfolio, "id">) => Promise<void>;
   handleDeletePortfolio: (id: string) => Promise<void>;
   setCurrentPortfolioId: (id: string) => Promise<void>;
   handleAddTransaction: (transaction: Omit<Transaction, "id">, portfolioId?: string) => Promise<void>;
-  handleImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<void>;
+  handleImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<{ added: number; skipped: number }>;
   handleDeleteTransaction: (id: string) => Promise<void>;
   handleEditTransaction: (updated: Transaction) => Promise<void>;
+  findTransaction: (id: string) => Transaction | undefined;
   handlePositionAction: (action: 'achat' | 'vente' | 'dividende', position: Position, portfolioId?: string) => void;
-  handleUpdateCash: (amount: number, type: "deposit" | "withdrawal", date: string) => Promise<void>;
+  handleUpdateCash: (amount: number, type: "deposit" | "withdrawal" | "fees" | "interests", date: string) => Promise<void>;
   handleUpdateStopLoss: (code: string, stopLoss: number | undefined) => Promise<void>;
   handleUpdateSector: (code: string, sector: string | undefined) => Promise<void>;
   handleUpdateCurrentPrice: (code: string, manualCurrentPrice: number | undefined) => Promise<void>;
@@ -111,7 +134,7 @@ export function PortfolioLayout() {
   const [portfolios, setPortfolios] = useState<Portfolio[]>([]);
   const [currentPortfolioId, setCurrentPortfolioIdState] = useState<string | null>(null);
   const [portfolioData, setPortfolioData] = useState<Record<string, PortfolioData>>({});
-  const { rates } = useExchangeRates();
+  const { getConversionRate } = useExchangeRates();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dialogInitialData, setDialogInitialData] = useState<any>({});
   const [dividendDialogOpen, setDividendDialogOpen] = useState(false);
@@ -125,53 +148,6 @@ export function PortfolioLayout() {
   const [backfillLoading, setBackfillLoading] = useState(false);
   const [backfillProgress, setBackfillProgress] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // ============================================================
-  // HELPER : parse date DD/MM/YYYY ou YYYY-MM-DD
-  // ============================================================
-
-  const parseDate = (d: string): number => {
-    if (/^\d{2}\/\d{2}\/\d{4}$/.test(d)) {
-      const [day, month, year] = d.split('/');
-      return new Date(`${year}-${month}-${day}`).getTime();
-    }
-    return new Date(d).getTime();
-  };
-
-  // ============================================================
-  // HELPER : recalcul du cash depuis zéro à partir des transactions
-  //   depot     → + unitPrice  (montant brut en devise portefeuille)
-  //   retrait   → - unitPrice
-  //   frais     → - unitPrice
-  //   interets  → + unitPrice
-  //   achat     → - (qté × prix × taux + frais + tff)
-  //   vente     → + (qté × prix × taux - frais - tff)
-  //   dividende → + (qté × prix × taux - taxe)
-  // ============================================================
-
-  const recalcCash = (transactions: Transaction[]): number => {
-    return transactions.reduce((cash, t) => {
-      const converted = t.unitPrice * (t.conversionRate || 1);
-      switch (t.type) {
-        case "depot":
-          return cash + t.unitPrice;
-        case "retrait":
-          return cash - t.unitPrice;
-        case "frais":
-          return cash - t.unitPrice;
-        case "interets":
-          return cash + t.unitPrice;
-        case "achat":
-          return cash - (t.quantity * converted + (t.fees || 0) + (t.tff || 0));
-        case "vente":
-          return cash + (t.quantity * converted - (t.fees || 0) - (t.tff || 0));
-        case "dividende":
-          return cash + (t.quantity * converted - ((t as any).tax || 0));
-        default:
-          return cash;
-      }
-    }, 0);
-  };
 
   // ============================================================
   // CHARGEMENT DES DONNÉES
@@ -208,8 +184,45 @@ export function PortfolioLayout() {
     }
   }, []);
 
+  /** Un import a été coupé (page fermée, plantage) : proposer de remettre les données d'avant. */
+  const offerPendingRestore = async () => {
+    try {
+      const pending = await getPendingRestore();
+      if (!pending) return;
+      const date = new Date(pending.startedAt).toLocaleString("fr-FR", { dateStyle: "long", timeStyle: "short" });
+      const recover = await confirmDialog({
+        title: "Import interrompu",
+        description: `L'import lancé le ${date} ne s'est pas terminé : les données affichées peuvent être incomplètes.\n\nRemettre les données d'avant cet import ? Les modifications faites depuis seront perdues.`,
+        confirmLabel: "Remettre mes données",
+        cancelLabel: "Ne pas remettre",
+      });
+      if (recover) {
+        const toastId = toast.loading("Remise en place des données, ne ferme pas cette page…");
+        try {
+          await recoverPendingRestore();
+          toast.success("Tes données d'avant l'import sont de nouveau en place.", { id: toastId });
+        } catch (err) {
+          console.error(err);
+          toast.error("Remise en place impossible pour l'instant. Rien n'est perdu : recharge la page pour réessayer.", { id: toastId, duration: Infinity });
+        }
+        return;
+      }
+      const discard = await confirmDialog({
+        title: "Garder les données actuelles ?",
+        description: "La question ne sera plus posée. Les données d'avant l'import seront téléchargées dans un fichier.",
+        confirmLabel: "Garder les données actuelles",
+        cancelLabel: "Décider plus tard",
+        variant: "destructive",
+      });
+      if (discard) await discardPendingRestore();
+    } catch (err) {
+      console.error("Erreur vérification import interrompu:", err);
+    }
+  };
+
   useEffect(() => {
     const init = async () => {
+      await offerPendingRestore();
       try {
         await refreshData();
         const savedCurrentId = await getCurrentPortfolioId();
@@ -336,8 +349,10 @@ export function PortfolioLayout() {
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const ok = await confirmDialog({ description: "Importer ce fichier va remplacer toutes les données actuelles.\n\nContinuer ?", confirmLabel: "Importer", variant: "destructive" });
+    const ok = await confirmDialog({ description: "Importer ce fichier va remplacer toutes les données actuelles. Une copie de l'état actuel sera d'abord téléchargée.\n\nContinuer ?", confirmLabel: "Importer", variant: "destructive" });
     if (!ok) { e.target.value = ""; return; }
+    const warnBeforeUnload = (ev: BeforeUnloadEvent) => { ev.preventDefault(); };
+    let toastId: string | number | undefined;
     try {
       const text = await file.text();
       let data: any;
@@ -346,13 +361,19 @@ export function PortfolioLayout() {
         e.target.value = "";
         return;
       }
+      window.addEventListener("beforeunload", warnBeforeUnload);
+      toastId = toast.loading("Import en cours, ne ferme pas cette page…");
       await importDatabase(data);
-      toast.success("Import terminé !");
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+      toast.success("Import terminé !", { id: toastId });
       window.location.reload();
     } catch (err) {
       console.error(err);
-      toast.error("Import impossible.");
+      const intact = !(err instanceof RestoreError) || err.dataIntact;
+      toast.error((err as { message?: string } | null)?.message || "Import impossible.", { id: toastId, duration: intact ? 10000 : Infinity });
+      await refreshData();
     } finally {
+      window.removeEventListener("beforeunload", warnBeforeUnload);
       e.target.value = "";
     }
   };
@@ -406,150 +427,28 @@ export function PortfolioLayout() {
         const pid = portfolio.code || portfolio.name;
         const isEur = !portfolio.currency || portfolio.currency === "EUR";
         // rate = 1 EUR = ? portfolio_currency → pour convertir → EUR : diviser par rate
-        const rate: number = (rates as Record<string, number>)[portfolio.currency] || 1;
+        const rate: number = getConversionRate(portfolio.currency);
 
-        if (isEur) {
-          // ── Portefeuille EUR : pas de conversion ────────────────
-          data.transactions.forEach(t => {
-            allTx.push({ ...t, portfolioCode: pid, portfolioId: portfolio.id } as any);
-          });
-          data.positions.forEach(p => {
-            allPos.push({ ...p, portfolioCode: pid, portfolioId: portfolio.id });
-          });
-          data.closedPositions.forEach(cp => {
-            allClosed.push({ ...cp, portfolioCode: pid });
-          });
-        } else {
-          // ── Portefeuille non-EUR : replay des transactions pour taux historiques ──
-
-          // 1. Transactions converties (historique + dépôts/retraits)
-          data.transactions.forEach(t => {
-            const toEur: number = t.portfolioToEurRate ?? (1 / rate);
-            let convertedTx: Transaction;
-            if (t.type === "depot" || t.type === "retrait" || t.type === "frais" || t.type === "interets") {
-              convertedTx = { ...t, unitPrice: t.unitPrice * toEur };
-            } else {
-              convertedTx = {
-                ...t,
-                conversionRate: (t.conversionRate || 1) * toEur,
-                fees: (t.fees || 0) * toEur,
-                tff: (t.tff || 0) * toEur,
-                ...(t.tax !== undefined ? { tax: t.tax * toEur } : {}),
-              };
-            }
-            allTx.push({ ...convertedTx, portfolioCode: pid, portfolioId: portfolio.id } as any);
-          });
-
-          // 2. Replay achats/ventes → coût EUR par position et par cloture
-          // eurCostMap : coût historique EUR des positions en cours
-          // closedEurMap : valeurs EUR des positions clôturées (clé = CODE|saleDate)
-          const eurCostMap = new Map<string, { totalCostEur: number; quantity: number }>();
-          const closedEurMap = new Map<string, { pruEur: number; totalPurchaseEur: number; totalSaleEur: number; gainLossEur: number }>();
-
-          [...data.transactions]
-            .filter(t => t.type === "achat" || t.type === "vente")
-            .sort((a, b) => {
-              const diff = parseDate(a.date) - parseDate(b.date);
-              if (diff !== 0) return diff;
-              if (a.type === "achat" && b.type === "vente") return -1;
-              if (a.type === "vente" && b.type === "achat") return 1;
-              return 0;
-            })
-            .forEach(t => {
-              const code = t.code.trim().toUpperCase();
-              const toEur: number = t.portfolioToEurRate ?? (1 / rate);
-              if (t.type === "achat") {
-                const costInPort = t.quantity * t.unitPrice * (t.conversionRate || 1) + (t.fees || 0) + (t.tff || 0);
-                const costEur = costInPort * toEur;
-                const ex = eurCostMap.get(code);
-                if (ex) { ex.totalCostEur += costEur; ex.quantity += t.quantity; }
-                else eurCostMap.set(code, { totalCostEur: costEur, quantity: t.quantity });
-              } else {
-                const ex = eurCostMap.get(code);
-                if (ex && ex.quantity >= t.quantity) {
-                  const pruEur = ex.totalCostEur / ex.quantity;
-                  const totalPurchaseEur = t.quantity * pruEur;
-                  const saleInPort = t.quantity * t.unitPrice * (t.conversionRate || 1) - (t.fees || 0) - (t.tff || 0);
-                  const totalSaleEur = saleInPort * toEur;
-                  closedEurMap.set(`${code}|${t.date}`, {
-                    pruEur,
-                    totalPurchaseEur,
-                    totalSaleEur,
-                    gainLossEur: totalSaleEur - totalPurchaseEur,
-                  });
-                  ex.totalCostEur -= totalPurchaseEur;
-                  ex.quantity -= t.quantity;
-                  if (ex.quantity === 0) eurCostMap.delete(code);
-                }
-              }
-            });
-
-          // 3. Dividendes EUR par code (pour les positions clôturées)
-          const dividendsByCode = new Map<string, Array<{ date: string; amountEur: number }>>();
-          data.transactions
-            .filter(t => t.type === "dividende")
-            .forEach(t => {
-              const code = t.code.trim().toUpperCase();
-              const toEur: number = t.portfolioToEurRate ?? (1 / rate);
-              const amountEur = (t.quantity * t.unitPrice * (t.conversionRate || 1) - ((t as any).tax || 0)) * toEur;
-              if (!dividendsByCode.has(code)) dividendsByCode.set(code, []);
-              dividendsByCode.get(code)!.push({ date: t.date, amountEur });
-            });
-
-          // 4. Positions en cours : PRU + totalCost en EUR historique
-          //    Cours actuel et stop loss : taux du jour
-          data.positions.forEach(p => {
-            const code = p.code.trim().toUpperCase();
-            const eurCost = eurCostMap.get(code);
-            const totalCostEur = eurCost?.totalCostEur ?? (p.totalCost / rate);
-            const pruEur = p.quantity > 0 ? totalCostEur / p.quantity : p.pru / rate;
-            allPos.push({
-              ...p,
-              totalCost: totalCostEur,
-              pru: pruEur,
-              ...(p.stopLoss !== undefined ? { stopLoss: p.stopLoss / rate } : {}),
-              portfolioCode: pid,
-              portfolioId: portfolio.id,
-            });
-          });
-
-          // 5. Positions clôturées : valeurs EUR historiques
-          data.closedPositions.forEach(cp => {
-            const code = cp.code.trim().toUpperCase();
-            const eurVals = closedEurMap.get(`${code}|${cp.saleDate}`);
-            const divs = dividendsByCode.get(code) ?? [];
-            const purchaseTs = parseDate(cp.purchaseDate);
-            const saleTs = parseDate(cp.saleDate);
-            const dividendsEur = divs
-              .filter(d => parseDate(d.date) >= purchaseTs && parseDate(d.date) <= saleTs)
-              .reduce((sum, d) => sum + d.amountEur, 0);
-            const convertedCp: ClosedPosition = eurVals ? {
-              ...cp,
-              pru: eurVals.pruEur,
-              averageSalePrice: cp.quantity > 0 ? eurVals.totalSaleEur / cp.quantity : cp.averageSalePrice / rate,
-              totalPurchase: eurVals.totalPurchaseEur,
-              totalSale: eurVals.totalSaleEur,
-              gainLoss: eurVals.gainLossEur,
-              gainLossPercent: eurVals.totalPurchaseEur > 0 ? (eurVals.gainLossEur / eurVals.totalPurchaseEur) * 100 : cp.gainLossPercent,
-              dividends: dividendsEur || (cp.dividends || 0) / rate,
-            } : {
-              ...cp,
-              pru: cp.pru / rate,
-              averageSalePrice: cp.averageSalePrice / rate,
-              totalPurchase: cp.totalPurchase / rate,
-              totalSale: cp.totalSale / rate,
-              gainLoss: cp.gainLoss / rate,
-              gainLossPercent: cp.gainLossPercent,
-              dividends: dividendsEur || (cp.dividends || 0) / rate,
-            };
-            allClosed.push({ ...convertedCp, portfolioCode: pid });
-          });
-        }
+        const eur = isEur ? data : portfolioToEur(data, rate);
+        eur.transactions.forEach(t => allTx.push({ ...t, portfolioCode: pid, portfolioId: portfolio.id }));
+        eur.positions.forEach(p => allPos.push({ ...p, portfolioCode: pid, portfolioId: portfolio.id }));
+        eur.closedPositions.forEach(cp => allClosed.push({ ...cp, portfolioCode: pid }));
       });
       return { transactions: allTx, positions: allPos, closedPositions: allClosed };
     }
     return portfolioData[currentPortfolioId] ?? { transactions: [], positions: [], closedPositions: [] };
-  }, [currentPortfolioId, portfolioData, portfolios, rates]);
+  }, [currentPortfolioId, portfolioData, portfolios, getConversionRate]);
+
+  const { currentCash, cashAt } = useMemo(() => {
+    const shown = currentPortfolioId === "ALL" ? portfolios : portfolios.filter(p => p.id === currentPortfolioId);
+    const currency = currentPortfolioId === "ALL" ? "EUR" : shown[0]?.currency || "EUR";
+    const sum = (cashOf: (p: Portfolio) => number) =>
+      totalCash(shown.map(p => ({ currency: p.currency, cash: cashOf(p) })), currency, getConversionRate);
+    return {
+      currentCash: sum(p => p.cash || 0),
+      cashAt: (date: string) => sum(p => computeCash(portfolioData[p.id]?.transactions ?? [], date)),
+    };
+  }, [currentPortfolioId, portfolioData, portfolios, getConversionRate]);
 
   const quoteSymbols = useMemo(
     () => Array.from(new Set(currentData.positions.map(p => (p.code || '').trim().toUpperCase()).filter(Boolean))),
@@ -582,151 +481,175 @@ export function PortfolioLayout() {
 
     const targetPortfolio = portfolios.find(p => p.id === targetId);
     const portCurrency = targetPortfolio?.currency || "EUR";
-    const eurRate: number = portCurrency === "EUR" ? 1 : 1 / ((rates as Record<string, number>)[portCurrency] || 1);
+    const eurRate: number = portCurrency === "EUR" ? 1 : 1 / getConversionRate(portCurrency);
     const newTx: DBTransaction = {
       ...transaction,
       id: crypto.randomUUID(),
       portfolioId: targetId,
       portfolioToEurRate: eurRate,
     };
-    await dbAddTransaction(newTx);
 
-    const targetData = portfolioData[targetId] ?? { transactions: [], positions: [], closedPositions: [] };
-    const newTransactions = [...targetData.transactions, { ...transaction, id: newTx.id }];
-
-    if (transaction.type === "achat") {
-      await handlePurchase(newTx, targetData, targetId);
-    } else if (transaction.type === "vente") {
-      await handleSale(newTx, newTransactions, targetData, targetId);
-      await updateSwingPlanOnSale(transaction.code, transaction.unitPrice * (transaction.conversionRate || 1));
-    } else if (transaction.type === "dividende") {
-      await handleDividend(newTx, targetId);
-    }
-
-    await refreshData();
-  };
-
-  const handlePurchase = async (tx: DBTransaction, targetData: PortfolioData, portfolioId: string) => {
-    const txCode = (tx.code || "").trim().toUpperCase();
-    const convertedUnitPrice = tx.unitPrice * (tx.conversionRate || 1);
-    const totalCost = tx.quantity * convertedUnitPrice + (tx.fees || 0) + (tx.tff || 0);
-
-    const portfolio = portfolios.find(p => p.id === portfolioId);
-    if (portfolio) await dbUpdatePortfolio(portfolioId, { cash: (portfolio.cash || 0) - totalCost });
-
-    const existing = targetData.positions.find(p => (p.code || "").trim().toUpperCase() === txCode);
-    if (existing) {
-      const newTotalCost = existing.totalCost + totalCost;
-      const newQuantity = existing.quantity + tx.quantity;
-      // Targeted update : ne touche pas stop_loss ni manual_current_price (safe multi-devices)
-      await updatePositionQuantityAndCost(portfolioId, tx.code, newQuantity, newTotalCost, newTotalCost / newQuantity);
-    } else {
-      await upsertPosition({ id: crypto.randomUUID(), portfolioId, code: tx.code, name: tx.name, quantity: tx.quantity, totalCost, pru: totalCost / tx.quantity, currency: tx.currency, sector: tx.sector });
-    }
-  };
-
-  const handleSale = async (tx: DBTransaction, newTransactions: Transaction[], targetData: PortfolioData, portfolioId: string) => {
-    const existing = targetData.positions.find(p => p.code === tx.code);
-    if (!existing) { console.warn(`Vente ignorée : aucune position pour ${tx.code}`); return; }
-    if (existing.quantity < tx.quantity) { toast.error("Quantité insuffisante pour la vente"); return; }
-
-    const convertedUnitPrice = tx.unitPrice * (tx.conversionRate || 1);
-    const totalSale = tx.quantity * convertedUnitPrice - (tx.fees || 0) - (tx.tff || 0);
-    const totalPurchase = tx.quantity * existing.pru;
-    const gainLoss = totalSale - totalPurchase;
-
-    const portfolio = portfolios.find(p => p.id === portfolioId);
-    if (portfolio) await dbUpdatePortfolio(portfolioId, { cash: (portfolio.cash || 0) + totalSale });
-
-    const purchaseTx = newTransactions.filter(t => t.code === tx.code && t.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-    const purchaseDate = new Date(purchaseTx?.date || tx.date);
-    const saleDate = new Date(tx.date);
-    const dividends = newTransactions.filter(t => t.code === tx.code && t.type === "dividende" && new Date(t.date) >= purchaseDate && new Date(t.date) <= saleDate).reduce((sum, t) => sum + ((t.unitPrice * t.quantity * t.conversionRate) - (t.tax || 0)), 0);
-
-    await addClosedPosition({ id: crypto.randomUUID(), portfolioId, code: tx.code, name: tx.name, purchaseDate: purchaseTx?.date || tx.date, saleDate: tx.date, quantity: tx.quantity, pru: existing.pru, averageSalePrice: totalSale / tx.quantity, totalPurchase, totalSale, gainLoss, gainLossPercent: (gainLoss / totalPurchase) * 100, dividends, sector: existing.sector });
-
-    const newQuantity = existing.quantity - tx.quantity;
-    if (newQuantity === 0) await dbDeletePosition(portfolioId, tx.code);
-    // Targeted update : ne touche pas stop_loss ni manual_current_price (safe multi-devices)
-    else await updatePositionQuantityAndCost(portfolioId, tx.code, newQuantity, existing.totalCost - totalPurchase, existing.pru);
-  };
-
-  const handleDividend = async (tx: DBTransaction, portfolioId: string) => {
-    const portfolio = portfolios.find(p => p.id === portfolioId);
-    if (portfolio) {
-      const dividendAmount = (tx.unitPrice * tx.quantity * (tx.conversionRate || 1)) - (tx.tax || 0);
-      await dbUpdatePortfolio(portfolioId, { cash: (portfolio.cash || 0) + dividendAmount });
-    }
-  };
-
-  const handleImportTransactions = async (transactions: Omit<Transaction, "id">[]): Promise<void> => {
-    const targetPortfolioId = currentPortfolioId;
-    if (!targetPortfolioId || targetPortfolioId === "ALL") {
-      toast.error("Veuillez sélectionner un portefeuille spécifique avant d'importer.");
-      return;
-    }
-
-    const [existingTxs, existingPos, existingClosed] = await Promise.all([
-      getTransactions(targetPortfolioId),
-      getPositions(targetPortfolioId),
-      getClosedPositions(targetPortfolioId),
-    ]);
-
-    const allTx: DBTransaction[] = [...existingTxs];
-    const positions: DBPosition[] = [...existingPos];
-    const closedPositions: DBClosedPosition[] = [...existingClosed];
-
-    const sortedTransactions = [...transactions].sort((a, b) => {
-      const dateDiff = parseDate(a.date) - parseDate(b.date);
-      if (dateDiff !== 0) return dateDiff;
-      if (a.type === "achat" && b.type === "vente") return -1;
-      if (a.type === "vente" && b.type === "achat") return 1;
-      return 0;
-    });
-
-    for (const tx of sortedTransactions) {
-      const newTx: DBTransaction = { ...tx, id: crypto.randomUUID(), portfolioId: targetPortfolioId };
-      allTx.push(newTx);
-      const txCode = (tx.code || "").trim().toUpperCase();
-      const convertedUnitPrice = tx.unitPrice * (tx.conversionRate || 1);
-
-      if (tx.type === "achat") {
-        const idx = positions.findIndex(p => (p.code || "").trim().toUpperCase() === txCode);
-        const totalCost = tx.quantity * convertedUnitPrice + (tx.fees || 0) + (tx.tff || 0);
-        if (idx >= 0) {
-          const pos = positions[idx];
-          const newTotalCost = pos.totalCost + totalCost;
-          const newQuantity = pos.quantity + tx.quantity;
-          positions[idx] = { ...pos, quantity: newQuantity, totalCost: newTotalCost, pru: newTotalCost / newQuantity, currency: tx.currency };
-        } else {
-          positions.push({ id: crypto.randomUUID(), portfolioId: targetPortfolioId, code: tx.code, name: tx.name, quantity: tx.quantity, totalCost, pru: totalCost / tx.quantity, currency: tx.currency, sector: tx.sector });
-        }
-      } else if (tx.type === "vente") {
-        const idx = positions.findIndex(p => (p.code || "").trim().toUpperCase() === txCode);
-        if (idx < 0) { console.warn(`Import: vente ignorée, aucune position pour ${txCode}`); continue; }
-        const pos = positions[idx];
-        if (pos.quantity < tx.quantity) { console.warn(`Import: quantité insuffisante pour ${txCode}`); continue; }
-        const totalSale = tx.quantity * convertedUnitPrice - (tx.fees || 0) - (tx.tff || 0);
-        const totalPurchase = tx.quantity * pos.pru;
-        const gainLoss = totalSale - totalPurchase;
-        const purchaseTx = allTx.filter(t => (t.code || "").trim().toUpperCase() === txCode && t.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-        closedPositions.push({ id: crypto.randomUUID(), portfolioId: targetPortfolioId, code: tx.code, name: tx.name, purchaseDate: purchaseTx?.date || tx.date, saleDate: tx.date, quantity: tx.quantity, pru: pos.pru, totalPurchase, totalSale, averageSalePrice: totalSale / tx.quantity, gainLoss, gainLossPercent: (gainLoss / totalPurchase) * 100, dividends: 0, sector: pos.sector });
-        const newQuantity = pos.quantity - tx.quantity;
-        if (newQuantity === 0) positions.splice(idx, 1);
-        else positions[idx] = { ...pos, quantity: newQuantity, totalCost: pos.totalCost - totalPurchase };
+    // Contrôle avant toute écriture, sur l'historique lu en base et à la date de la vente :
+    // une vente refusée n'enregistre rien. Une vente antidatée ne doit pas non plus rendre
+    // impossible une vente plus récente.
+    if (newTx.type === "vente") {
+      let before: DBTransaction[];
+      try {
+        before = await getTransactions(targetId);
+      } catch (err) {
+        console.error("Contrôle de la quantité détenue:", err);
+        toast.error("Impossible de vérifier la quantité détenue. La vente n'a pas été enregistrée.");
+        return;
+      }
+      const refused = findNewOversizedSales(before, [...before, newTx]);
+      if (refused.length > 0) {
+        toast.error(`Quantité insuffisante : ${refused.map(describeOversizedSale).join(" ; ")}. Rien n'a été enregistré.`);
+        return;
       }
     }
 
-    // Recalcul du cash depuis toutes les transactions (existantes + importées)
+    await dbAddTransaction(newTx);
 
-    await deleteTransactionsByPortfolio(targetPortfolioId);
-    await deletePositionsByPortfolio(targetPortfolioId);
-    await deleteClosedPositionsByPortfolio(targetPortfolioId);
-    await bulkAddTransactions(allTx);
-    await bulkUpsertPositions(positions);
-    await bulkAddClosedPositions(closedPositions);
-    await dbUpdatePortfolio(targetPortfolioId, { cash: newCash });
+    await applyNewTransaction(newTx);
+    if (transaction.type === "vente") {
+      await updateSwingPlanOnSale(transaction.code, transaction.unitPrice * (transaction.conversionRate || 1));
+    }
+
     await refreshData();
+  };
+
+  // ============================================================
+  // ENREGISTREMENT DES POSITIONS (calculs : utils/positions.ts)
+  // ============================================================
+
+  const warnIgnoredSales = (state: PortfolioState) => {
+    if (state.ignoredSales.length === 0) return;
+    const codes = Array.from(new Set(state.ignoredSales.map(t => normalizeCode(t.code)))).join(", ");
+    toast.warning(`Vente(s) sans quantité suffisante, non prise(s) en compte dans les positions : ${codes}`);
+  };
+
+  /**
+   * Remplace les positions, clôtures et liquidités d'un portefeuille par l'état calculé.
+   * Les anciennes lignes ne sont supprimées qu'une fois les nouvelles écrites : un échec
+   * en cours de route ne fait pas perdre les stop loss ni les cours saisis à la main.
+   */
+  const savePortfolioState = async (
+    portfolioId: string,
+    state: PortfolioState,
+    stored: { positions: DBPosition[]; closedPositions: DBClosedPosition[] }
+  ) => {
+    const storedIds = new Map(stored.positions.map(p => [p.code, p.id]));
+    await bulkUpsertPositions(state.positions.map(p => ({ ...p, id: storedIds.get(p.code) ?? crypto.randomUUID(), portfolioId })));
+    const openCodes = new Set(state.positions.map(p => p.code));
+    for (const p of stored.positions) {
+      if (!openCodes.has(p.code)) await dbDeletePosition(portfolioId, p.code);
+    }
+    await bulkAddClosedPositions(state.closedPositions.map(p => ({ ...p, id: crypto.randomUUID(), portfolioId })));
+    await deleteClosedPositionsByIds(stored.closedPositions.map(p => p.id!));
+    await dbUpdatePortfolio(portfolioId, { cash: state.cash });
+    warnIgnoredSales(state);
+  };
+
+  /** Recalcule un portefeuille entier depuis les transactions en base. */
+  const rebuildPortfolio = async (portfolioId: string, sectorOverride?: { code: string; sector: string }): Promise<PortfolioState> => {
+    const [transactions, positions, closedPositions] = await Promise.all([
+      getTransactions(portfolioId),
+      getPositions(portfolioId),
+      getClosedPositions(portfolioId),
+    ]);
+    const withSector = <T extends Position | ClosedPosition>(p: T): T =>
+      sectorOverride && normalizeCode(p.code) === normalizeCode(sectorOverride.code)
+        ? { ...p, sector: sectorOverride.sector }
+        : p;
+    const state = buildPortfolioState(transactions, {
+      positions: positions.map(withSector),
+      closedPositions: closedPositions.map(withSector),
+    });
+    await savePortfolioState(portfolioId, state, { positions, closedPositions });
+    return state;
+  };
+
+  /**
+   * Répercute une transaction déjà enregistrée. Si elle est la plus récente de son titre,
+   * seule la ligne concernée est écrite, sans toucher au stop loss ni au cours manuel
+   * (modifiables depuis un autre appareil). Si elle est antidatée, tout est recalculé.
+   */
+  const applyNewTransaction = async (tx: DBTransaction) => {
+    const { portfolioId } = tx;
+    const code = normalizeCode(tx.code);
+    const [transactions, positions, closedPositions] = await Promise.all([
+      getTransactions(portfolioId),
+      getPositions(portfolioId),
+      getClosedPositions(portfolioId),
+    ]);
+    const isLatest = !transactions.some(t =>
+      t.id !== tx.id
+      && normalizeCode(t.code) === code
+      && (t.type === "achat" || t.type === "vente")
+      && compareTransactions(t, tx) > 0
+    );
+    if (!isLatest) {
+      await rebuildPortfolio(portfolioId);
+      return;
+    }
+
+    const state = buildPortfolioState(transactions, { positions, closedPositions });
+    if (state.ignoredSales.some(t => t.id === tx.id)) {
+      toast.error("Quantité insuffisante pour la vente");
+      return;
+    }
+
+    await dbUpdatePortfolio(portfolioId, { cash: state.cash });
+    if (tx.type !== "achat" && tx.type !== "vente") return;
+
+    const existing = positions.find(p => normalizeCode(p.code) === code);
+    const updated = state.positions.find(p => normalizeCode(p.code) === code);
+    if (existing && updated) {
+      await updatePositionQuantityAndCost(portfolioId, existing.code, updated.quantity, updated.totalCost, updated.pru);
+    } else if (updated) {
+      await upsertPosition({ ...updated, id: crypto.randomUUID(), portfolioId });
+    } else if (existing) {
+      await dbDeletePosition(portfolioId, existing.code);
+    }
+    if (tx.type === "vente") {
+      // La vente est la dernière opération du titre, donc sa dernière clôture.
+      const closed = state.closedPositions.filter(p => normalizeCode(p.code) === code).at(-1);
+      if (closed) await addClosedPosition({ ...closed, id: crypto.randomUUID(), portfolioId });
+    }
+  };
+
+  const handleImportTransactions = async (transactions: Omit<Transaction, "id">[]): Promise<{ added: number; skipped: number }> => {
+    const portfolioId = currentPortfolioId;
+    if (!portfolioId || portfolioId === "ALL") {
+      throw new Error("Veuillez sélectionner un portefeuille spécifique avant d'importer.");
+    }
+
+    const [existingTxs, positions, closedPositions] = await Promise.all([
+      getTransactions(portfolioId),
+      getPositions(portfolioId),
+      getClosedPositions(portfolioId),
+    ]);
+
+    // Tout est calculé, et les ventes trop grandes refusées, avant la première écriture
+    const plan = buildImportPlan(portfolioId, transactions, { transactions: existingTxs, positions, closedPositions });
+    const newCash = computeCash(plan.allTransactions);
+
+    // L'historique n'est jamais effacé. Les transactions sont ajoutées en une seule requête (tout ou rien),
+    // puis le reste en découle : si une étape échoue, relancer le même fichier la termine sans doublon.
+    await bulkAddTransactions(plan.toAdd);
+    try {
+      await bulkUpsertPositions(plan.positions);
+      for (const code of plan.positionCodesToDelete) await dbDeletePosition(portfolioId, code);
+      await bulkAddClosedPositions(plan.closedToAdd);
+      await deleteClosedPositionsByIds(plan.closedIdsToDelete);
+      await dbUpdatePortfolio(portfolioId, { cash: newCash });
+    } catch (err) {
+      console.error("Import interrompu:", err);
+      throw new Error("les transactions sont enregistrées, mais la mise à jour des positions a été interrompue. Relancez l'import du même fichier pour la terminer : aucune ligne ne sera ajoutée en double.");
+    } finally {
+      await refreshData();
+    }
+    return { added: plan.toAdd.length, skipped: plan.skipped };
   };
 
   // ============================================================
@@ -738,67 +661,11 @@ export function PortfolioLayout() {
     if (!currentPortfolioId || currentPortfolioId === "ALL") return;
 
     await dbDeleteTransaction(id);
-    const updatedTransactions = currentData.transactions.filter(t => t.id !== id);
-
-    // Sauvegarder stop loss et cours manuels avant recalcul
-    const stopLossMap = new Map<string, { stopLoss?: number; manualCurrentPrice?: number }>();
-    (portfolioData[currentPortfolioId]?.positions ?? []).forEach(p => {
-      stopLossMap.set((p.code || "").trim().toUpperCase(), { stopLoss: p.stopLoss, manualCurrentPrice: p.manualCurrentPrice });
-    });
-
-    const newPositions: DBPosition[] = [];
-    const newClosedPositions: DBClosedPosition[] = [];
-
-    updatedTransactions
-      .filter(t => t.type === "achat" || t.type === "vente")
-      .sort((a, b) => {
-        const dateDiff = parseDate(a.date) - parseDate(b.date);
-        if (dateDiff !== 0) return dateDiff;
-        if (a.type === "achat" && b.type === "vente") return -1;
-        if (a.type === "vente" && b.type === "achat") return 1;
-        return 0;
-      })
-      .forEach(transaction => {
-        if (transaction.type === "achat") {
-          const convertedUnitPrice = transaction.unitPrice * transaction.conversionRate;
-          const totalCost = transaction.quantity * convertedUnitPrice + (transaction.fees || 0) + (transaction.tff || 0);
-          const existing = newPositions.find(p => p.code === transaction.code);
-          if (existing) {
-            const newTotalCost = existing.totalCost + totalCost;
-            const newQuantity = existing.quantity + transaction.quantity;
-            existing.quantity = newQuantity; existing.totalCost = newTotalCost; existing.pru = newTotalCost / newQuantity;
-          } else {
-            const saved = stopLossMap.get((transaction.code || "").trim().toUpperCase());
-            newPositions.push({ id: crypto.randomUUID(), portfolioId: currentPortfolioId, code: transaction.code, name: transaction.name, quantity: transaction.quantity, totalCost, pru: totalCost / transaction.quantity, currency: transaction.currency, sector: transaction.sector, ...saved });
-          }
-        } else if (transaction.type === "vente") {
-          const existing = newPositions.find(p => p.code === transaction.code);
-          if (existing && existing.quantity >= transaction.quantity) {
-            const convertedUnitPrice = transaction.unitPrice * transaction.conversionRate;
-            const totalSale = transaction.quantity * convertedUnitPrice - (transaction.fees || 0) - (transaction.tff || 0);
-            const totalPurchase = transaction.quantity * existing.pru;
-            const gainLoss = totalSale - totalPurchase;
-            const purchaseTx = updatedTransactions.filter(t => t.code === transaction.code && t.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-            const purchaseDate = new Date(purchaseTx?.date || transaction.date);
-            const saleDate = new Date(transaction.date);
-            const dividends = updatedTransactions.filter(t => t.code === transaction.code && t.type === "dividende" && new Date(t.date) >= purchaseDate && new Date(t.date) <= saleDate).reduce((sum, t) => sum + ((t.unitPrice * t.quantity * t.conversionRate) - (t.tax || 0)), 0);
-            newClosedPositions.push({ id: crypto.randomUUID(), portfolioId: currentPortfolioId, code: transaction.code, name: transaction.name, purchaseDate: purchaseTx?.date || transaction.date, saleDate: transaction.date, quantity: transaction.quantity, pru: existing.pru, averageSalePrice: totalSale / transaction.quantity, totalPurchase, totalSale, gainLoss, gainLossPercent: (gainLoss / totalPurchase) * 100, dividends, sector: existing.sector });
-            const newQuantity = existing.quantity - transaction.quantity;
-            if (newQuantity === 0) newPositions.splice(newPositions.indexOf(existing), 1);
-            else { existing.quantity = newQuantity; existing.totalCost -= totalPurchase; }
-          }
-        }
-      });
-
     try {
-      const newCash = recalcCash(updatedTransactions);
-      await deletePositionsByPortfolio(currentPortfolioId);
-      await deleteClosedPositionsByPortfolio(currentPortfolioId);
-      await bulkUpsertPositions(newPositions);
-      await bulkAddClosedPositions(newClosedPositions);
-      await dbUpdatePortfolio(currentPortfolioId, { cash: newCash });
+      await rebuildPortfolio(currentPortfolioId);
     } catch (err) {
       console.error('Erreur recalcul positions après suppression:', err);
+      toast.error("Transaction supprimée, mais le recalcul des positions a échoué. Lancez « Recalcul des positions ».");
     } finally {
       await refreshData();
     }
@@ -809,7 +676,7 @@ export function PortfolioLayout() {
   // ============================================================
 
   const handleEditTransaction = async (updated: Transaction) => {
-    const effectivePortfolioId = (updated as any).portfolioId || currentPortfolioId;
+    const effectivePortfolioId = updated.portfolioId || currentPortfolioId;
     if (!effectivePortfolioId || effectivePortfolioId === "ALL") return;
 
     // Trouver le portefeuille d'origine de la transaction
@@ -817,7 +684,20 @@ export function PortfolioLayout() {
       ([, d]) => d.transactions.some(t => t.id === updated.id)
     )?.[0];
 
-    const portfolioChanged = originalPortfolioId && originalPortfolioId !== effectivePortfolioId;
+    const portfolioChanged = !!originalPortfolioId && originalPortfolioId !== effectivePortfolioId;
+    const original = originalPortfolioId
+      ? portfolioData[originalPortfolioId].transactions.find(t => t.id === updated.id)
+      : undefined;
+
+    // Contrôle avant toute écriture : une vente agrandie au-delà de la quantité détenue est refusée
+    if (updated.type === "vente") {
+      const before = (portfolioData[effectivePortfolioId]?.transactions ?? []).filter(t => t.id !== updated.id);
+      const refused = findNewOversizedSales(before, [...before, updated]).find(o => o.id === updated.id);
+      if (refused) {
+        toast.error(`Modification refusée : ${describeOversizedSale(refused)}. Rien n'a été enregistré.`);
+        return;
+      }
+    }
 
     // Mise à jour Supabase (champs + portfolio_id si changé)
     const patch: Record<string, any> = {
@@ -831,162 +711,46 @@ export function PortfolioLayout() {
       tff: Number(updated.tff) || 0,
       currency: updated.currency,
       conversion_rate: Number(updated.conversionRate) || 1,
-      tax: updated.type === "dividende" ? ((updated as any).tax ?? null) : null,
-      sector: (updated as any).sector ?? null,
+      tax: updated.type === "dividende" ? (updated.tax ?? null) : null,
+      sector: updated.sector ?? null,
     };
-    if (portfolioChanged) patch.portfolio_id = effectivePortfolioId;
+    if (portfolioChanged) {
+      patch.portfolio_id = effectivePortfolioId;
+      // Le taux vers l'EUR dépend de la devise du portefeuille : à défaut, « Backfill taux EUR » le retrouvera.
+      const currencyOf = (id: string) => portfolios.find(p => p.id === id)?.currency || "EUR";
+      const target = currencyOf(effectivePortfolioId);
+      if (target !== currencyOf(originalPortfolioId)) patch.portfolio_to_eur_rate = target === "EUR" ? 1 : null;
+    }
 
-    await supabase.from("transactions").update(patch).eq("id", updated.id);
-
-    // Si le portefeuille a changé, recalculer les positions des deux portefeuilles
-    if (portfolioChanged && originalPortfolioId) {
-      // Sauvegarder stop loss des deux portefeuilles
-      const origStopLossMap = new Map<string, { stopLoss?: number; manualCurrentPrice?: number }>();
-      (portfolioData[originalPortfolioId]?.positions ?? []).forEach(p => {
-        origStopLossMap.set((p.code || "").trim().toUpperCase(), { stopLoss: p.stopLoss, manualCurrentPrice: p.manualCurrentPrice });
-      });
-      const newPortStopLossMap = new Map<string, { stopLoss?: number; manualCurrentPrice?: number }>();
-      (portfolioData[effectivePortfolioId]?.positions ?? []).forEach(p => {
-        newPortStopLossMap.set((p.code || "").trim().toUpperCase(), { stopLoss: p.stopLoss, manualCurrentPrice: p.manualCurrentPrice });
-      });
-
-      // 1. Recalc portefeuille d'origine (sans la transaction déplacée)
-      const origTxs = (portfolioData[originalPortfolioId]?.transactions ?? []).filter(t => t.id !== updated.id);
-      const origPositions: DBPosition[] = [];
-      const origClosed: DBClosedPosition[] = [];
-      origTxs.filter(t => t.type === "achat" || t.type === "vente").sort((a, b) => parseDate(a.date) - parseDate(b.date)).forEach(t => {
-        if (t.type === "achat") {
-          const cost = t.quantity * t.unitPrice * t.conversionRate + (t.fees || 0) + (t.tff || 0);
-          const ex = origPositions.find(p => p.code === t.code);
-          if (ex) { ex.totalCost += cost; ex.quantity += t.quantity; ex.pru = ex.totalCost / ex.quantity; }
-          else { const saved = origStopLossMap.get((t.code || "").trim().toUpperCase()); origPositions.push({ id: crypto.randomUUID(), portfolioId: originalPortfolioId, code: t.code, name: t.name, quantity: t.quantity, totalCost: cost, pru: cost / t.quantity, currency: t.currency, sector: t.sector, ...saved }); }
-        } else if (t.type === "vente") {
-          const ex = origPositions.find(p => p.code === t.code);
-          if (ex && ex.quantity >= t.quantity) {
-            const sale = t.quantity * t.unitPrice * t.conversionRate - (t.fees || 0);
-            const purchase = t.quantity * ex.pru;
-            const gainLoss = sale - purchase;
-            origClosed.push({ id: crypto.randomUUID(), portfolioId: originalPortfolioId, code: t.code, name: t.name, purchaseDate: t.date, saleDate: t.date, quantity: t.quantity, pru: ex.pru, averageSalePrice: sale / t.quantity, totalPurchase: purchase, totalSale: sale, gainLoss, gainLossPercent: (gainLoss / purchase) * 100, dividends: 0, sector: ex.sector });
-            const remaining = ex.quantity - t.quantity;
-            if (remaining === 0) origPositions.splice(origPositions.indexOf(ex), 1);
-            else { ex.quantity = remaining; ex.totalCost -= purchase; }
-          }
-        }
-      });
-      await deletePositionsByPortfolio(originalPortfolioId);
-      await deleteClosedPositionsByPortfolio(originalPortfolioId);
-      await bulkUpsertPositions(origPositions);
-      await bulkAddClosedPositions(origClosed);
-      await dbUpdatePortfolio(originalPortfolioId, { cash: recalcCash(origTxs) });
-
-      // 2. Recalc nouveau portefeuille (transactions existantes + transaction déplacée)
-      const newPortfolioTxs = [...(portfolioData[effectivePortfolioId]?.transactions ?? []), updated];
-      const newPortfolioPositions: DBPosition[] = [];
-      const newPortfolioClosed: DBClosedPosition[] = [];
-      newPortfolioTxs.filter(t => t.type === "achat" || t.type === "vente").sort((a, b) => {
-        const dateDiff = parseDate(a.date) - parseDate(b.date);
-        if (dateDiff !== 0) return dateDiff;
-        if (a.type === "achat" && b.type === "vente") return -1;
-        if (a.type === "vente" && b.type === "achat") return 1;
-        return 0;
-      }).forEach(t => {
-        if (t.type === "achat") {
-          const cost = t.quantity * t.unitPrice * t.conversionRate + (t.fees || 0) + (t.tff || 0);
-          const ex = newPortfolioPositions.find(p => p.code === t.code);
-          if (ex) { ex.totalCost += cost; ex.quantity += t.quantity; ex.pru = ex.totalCost / ex.quantity; }
-          else { const saved = newPortStopLossMap.get((t.code || "").trim().toUpperCase()); newPortfolioPositions.push({ id: crypto.randomUUID(), portfolioId: effectivePortfolioId, code: t.code, name: t.name, quantity: t.quantity, totalCost: cost, pru: cost / t.quantity, currency: t.currency, sector: t.sector, ...saved }); }
-        } else if (t.type === "vente") {
-          const ex = newPortfolioPositions.find(p => p.code === t.code);
-          if (ex && ex.quantity >= t.quantity) {
-            const sale = t.quantity * t.unitPrice * t.conversionRate - (t.fees || 0);
-            const purchase = t.quantity * ex.pru;
-            const gainLoss = sale - purchase;
-            const purchaseTx = newPortfolioTxs.filter(tx => tx.code === t.code && tx.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-            const dividends = newPortfolioTxs.filter(tx => tx.code === t.code && tx.type === "dividende").reduce((sum, tx) => sum + (tx.unitPrice * tx.quantity * tx.conversionRate - (tx.tax || 0)), 0);
-            newPortfolioClosed.push({ id: crypto.randomUUID(), portfolioId: effectivePortfolioId, code: t.code, name: t.name, purchaseDate: purchaseTx?.date || t.date, saleDate: t.date, quantity: t.quantity, pru: ex.pru, averageSalePrice: sale / t.quantity, totalPurchase: purchase, totalSale: sale, gainLoss, gainLossPercent: (gainLoss / purchase) * 100, dividends, sector: ex.sector });
-            const remaining = ex.quantity - t.quantity;
-            if (remaining === 0) newPortfolioPositions.splice(newPortfolioPositions.indexOf(ex), 1);
-            else { ex.quantity = remaining; ex.totalCost -= purchase; }
-          }
-        }
-      });
-      await deletePositionsByPortfolio(effectivePortfolioId);
-      await deleteClosedPositionsByPortfolio(effectivePortfolioId);
-      await bulkUpsertPositions(newPortfolioPositions);
-      await bulkAddClosedPositions(newPortfolioClosed);
-      await dbUpdatePortfolio(effectivePortfolioId, { cash: recalcCash(newPortfolioTxs) });
-
-      await refreshData();
+    const { error } = await supabase.from("transactions").update(patch).eq("id", updated.id);
+    if (error) {
+      console.error("Erreur modification transaction:", error);
+      toast.error("La modification n'a pas pu être enregistrée.");
       return;
     }
 
-    const portfolioTransactions = portfolioData[effectivePortfolioId]?.transactions ?? [];
-    const updatedTransactions = portfolioTransactions.map(t =>
-      t.id === updated.id ? updated : t
-    );
-
-    // Sauvegarder stop loss et cours manuels avant recalcul
-    const stopLossMap = new Map<string, { stopLoss?: number; manualCurrentPrice?: number }>();
-    (portfolioData[effectivePortfolioId]?.positions ?? []).forEach(p => {
-      stopLossMap.set((p.code || "").trim().toUpperCase(), { stopLoss: p.stopLoss, manualCurrentPrice: p.manualCurrentPrice });
-    });
-
-    const newPositions: DBPosition[] = [];
-    const newClosedPositions: DBClosedPosition[] = [];
-
-    updatedTransactions
-      .filter(t => t.type === "achat" || t.type === "vente")
-      .sort((a, b) => {
-        const dateDiff = parseDate(a.date) - parseDate(b.date);
-        if (dateDiff !== 0) return dateDiff;
-        if (a.type === "achat" && b.type === "vente") return -1;
-        if (a.type === "vente" && b.type === "achat") return 1;
-        return 0;
-      })
-      .forEach(transaction => {
-        if (transaction.type === "achat") {
-          const convertedUnitPrice = transaction.unitPrice * transaction.conversionRate;
-          const totalCost = transaction.quantity * convertedUnitPrice + (transaction.fees || 0) + (transaction.tff || 0);
-          const existing = newPositions.find(p => p.code === transaction.code);
-          if (existing) {
-            const newTotalCost = existing.totalCost + totalCost;
-            const newQuantity = existing.quantity + transaction.quantity;
-            existing.quantity = newQuantity; existing.totalCost = newTotalCost; existing.pru = newTotalCost / newQuantity;
-          } else {
-            const saved = stopLossMap.get((transaction.code || "").trim().toUpperCase());
-            newPositions.push({ id: crypto.randomUUID(), portfolioId: effectivePortfolioId, code: transaction.code, name: transaction.name, quantity: transaction.quantity, totalCost, pru: totalCost / transaction.quantity, currency: transaction.currency, sector: transaction.sector, ...saved });
-          }
-        } else if (transaction.type === "vente") {
-          const existing = newPositions.find(p => p.code === transaction.code);
-          if (existing && existing.quantity >= transaction.quantity) {
-            const convertedUnitPrice = transaction.unitPrice * transaction.conversionRate;
-            const totalSale = transaction.quantity * convertedUnitPrice - (transaction.fees || 0) - (transaction.tff || 0);
-            const totalPurchase = transaction.quantity * existing.pru;
-            const gainLoss = totalSale - totalPurchase;
-            const purchaseTx = updatedTransactions.filter(t => t.code === transaction.code && t.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-            const purchaseDate = new Date(purchaseTx?.date || transaction.date);
-            const saleDate = new Date(transaction.date);
-            const dividends = updatedTransactions.filter(t => t.code === transaction.code && t.type === "dividende" && new Date(t.date) >= purchaseDate && new Date(t.date) <= saleDate).reduce((sum, t) => sum + ((t.unitPrice * t.quantity * t.conversionRate) - (t.tax || 0)), 0);
-            newClosedPositions.push({ id: crypto.randomUUID(), portfolioId: effectivePortfolioId, code: transaction.code, name: transaction.name, purchaseDate: purchaseTx?.date || transaction.date, saleDate: transaction.date, quantity: transaction.quantity, pru: existing.pru, averageSalePrice: totalSale / transaction.quantity, totalPurchase, totalSale, gainLoss, gainLossPercent: (gainLoss / totalPurchase) * 100, dividends, sector: existing.sector });
-            const newQuantity = existing.quantity - transaction.quantity;
-            if (newQuantity === 0) newPositions.splice(newPositions.indexOf(existing), 1);
-            else { existing.quantity = newQuantity; existing.totalCost -= totalPurchase; }
-          }
-        }
-      });
-
     try {
-      const newCash = recalcCash(updatedTransactions);
-      await deletePositionsByPortfolio(effectivePortfolioId);
-      await deleteClosedPositionsByPortfolio(effectivePortfolioId);
-      await bulkUpsertPositions(newPositions);
-      await bulkAddClosedPositions(newClosedPositions);
-      await dbUpdatePortfolio(effectivePortfolioId, { cash: newCash });
+      if (portfolioChanged) await rebuildPortfolio(originalPortfolioId);
+      const sectorChanged = updated.sector && updated.sector !== original?.sector;
+      await rebuildPortfolio(
+        effectivePortfolioId,
+        sectorChanged ? { code: updated.code, sector: updated.sector! } : undefined
+      );
     } catch (err) {
       console.error('Erreur recalcul positions après édition:', err);
+      toast.error("Transaction modifiée, mais le recalcul des positions a échoué. Lancez « Recalcul des positions ».");
     } finally {
       await refreshData();
     }
+  };
+
+  /** Transaction telle qu'enregistrée : la vue consolidée affiche des montants convertis en EUR. */
+  const findTransaction = (id: string): Transaction | undefined => {
+    for (const [portfolioId, data] of Object.entries(portfolioData)) {
+      const found = data.transactions.find(t => t.id === id);
+      if (found) return { ...found, portfolioId };
+    }
+    return undefined;
   };
 
   // ============================================================
@@ -1017,12 +781,8 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
 
   const handleUpdateCash = async (amount: number, type: "deposit" | "withdrawal" | "fees" | "interests", date: string) => {
     if (!currentPortfolioId || !currentPortfolio) return;
-    const increases = type === "deposit" || type === "interests";
-    const newCash = increases
-      ? (currentPortfolio.cash || 0) + amount
-      : (currentPortfolio.cash || 0) - amount;
     const portCurrencyCash = currentPortfolio.currency || "EUR";
-    const eurRateCash: number = portCurrencyCash === "EUR" ? 1 : 1 / ((rates as Record<string, number>)[portCurrencyCash] || 1);
+    const eurRateCash: number = portCurrencyCash === "EUR" ? 1 : 1 / getConversionRate(portCurrencyCash);
     const TX_NAMES = { deposit: "Dépôt de liquidités", withdrawal: "Retrait de liquidités", fees: "Frais", interests: "Intérêts" };
     const TX_TYPES = { deposit: "depot", withdrawal: "retrait", fees: "frais", interests: "interets" } as const;
     const newTransaction: DBTransaction = {
@@ -1040,8 +800,8 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
       conversionRate: 1,
       portfolioToEurRate: eurRateCash,
     };
-    await dbUpdatePortfolio(currentPortfolioId, { cash: newCash });
     await dbAddTransaction(newTransaction);
+    await recalcCashFromDB(currentPortfolioId);
     await refreshData();
   };
 
@@ -1105,26 +865,9 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
   };
 
   // Recalcule le cash depuis Supabase pour un portefeuille donné
-const recalcCashFromDB = async (portfolioId: string) => {
-  const txs = await getTransactions(portfolioId);
-  console.log("nb txs:", txs.length);
-  console.log("première tx:", txs[0]);
-  const newCash = txs.reduce((cash, t) => {
-    const converted = t.unitPrice * (t.conversionRate || 1);
-    switch (t.type) {
-      case "depot":     return cash + t.unitPrice;
-      case "retrait":   return cash - t.unitPrice;
-      case "frais":     return cash - t.unitPrice;
-      case "interets":  return cash + t.unitPrice;
-      case "achat":     return cash - (t.quantity * converted + (t.fees || 0) + (t.tff || 0));
-      case "vente":     return cash + (t.quantity * converted - (t.fees || 0) - (t.tff || 0));
-      case "dividende": return cash + (t.quantity * converted - ((t as any).tax || 0));
-      default:          return cash;
-    }
-  }, 0);
-  console.log("newCash calculé:", newCash);
-  await dbUpdatePortfolio(portfolioId, { cash: newCash });
-};
+  const recalcCashFromDB = async (portfolioId: string) => {
+    await dbUpdatePortfolio(portfolioId, { cash: computeCash(await getTransactions(portfolioId)) });
+  };
 
   // ============================================================
   // CONTEXT
@@ -1135,10 +878,13 @@ const recalcCashFromDB = async (portfolioId: string) => {
     currentPortfolioId,
     currentPortfolio,
     currentData,
+    currentCash,
+    cashAt,
     handleCreatePortfolio,
     handleUpdatePortfolio,
     handleDeletePortfolio,
     handleEditTransaction,
+    findTransaction,
     setCurrentPortfolioId,
     handleAddTransaction,
     handleImportTransactions,
@@ -1298,137 +1044,14 @@ const recalcCashFromDB = async (portfolioId: string) => {
       toast.error("Sélectionnez un portefeuille spécifique pour recalculer les PRU.");
       return;
     }
-    if (!(await confirmDialog({ description: "Recalculer les PRU, positions et liquidités depuis l'historique des transactions ?\n\nLes stop loss et cours manuels seront préservés.", confirmLabel: "Recalculer" }))) return;
+    if (!(await confirmDialog({ description: "Recalculer les PRU, positions et liquidités depuis l'historique des transactions ?\n\nLes stop loss, cours manuels et secteurs seront préservés.", confirmLabel: "Recalculer" }))) return;
 
     setRecalcPRULoading(true);
-    setRecalcPRUProgress("Chargement des transactions depuis la base...");
+    setRecalcPRUProgress("Recalcul depuis les transactions en base...");
 
     try {
-      // Lecture fraîche depuis Supabase
-      const [txs, existingPos] = await Promise.all([
-        getTransactions(currentPortfolioId),
-        getPositions(currentPortfolioId),
-      ]);
-
-      setRecalcPRUProgress(`${txs.length} transaction(s) trouvée(s) — recalcul en cours...`);
-
-      // Préserver stop loss et cours manuels
-      const stopLossMap = new Map<string, { stopLoss?: number; manualCurrentPrice?: number }>();
-      existingPos.forEach(p => {
-        stopLossMap.set((p.code || "").trim().toUpperCase(), {
-          stopLoss: p.stopLoss,
-          manualCurrentPrice: p.manualCurrentPrice,
-        });
-      });
-
-      // Replay des transactions pour reconstruire positions et positions clôturées
-      const newPositions: DBPosition[] = [];
-      const newClosedPositions: DBClosedPosition[] = [];
-
-      const sortedTxs = [...txs]
-        .filter(t => t.type === "achat" || t.type === "vente")
-        .sort((a, b) => {
-          const diff = parseDate(a.date) - parseDate(b.date);
-          if (diff !== 0) return diff;
-          if (a.type === "achat" && b.type === "vente") return -1;
-          if (a.type === "vente" && b.type === "achat") return 1;
-          return 0;
-        });
-
-      for (const t of sortedTxs) {
-        const code = (t.code || "").trim().toUpperCase();
-        const convertedPrice = t.unitPrice * (t.conversionRate || 1);
-
-        if (t.type === "achat") {
-          const totalCost = t.quantity * convertedPrice + (t.fees || 0) + (t.tff || 0);
-          const existing = newPositions.find(p => (p.code || "").trim().toUpperCase() === code);
-          if (existing) {
-            const newTotalCost = existing.totalCost + totalCost;
-            const newQty = existing.quantity + t.quantity;
-            existing.totalCost = newTotalCost;
-            existing.quantity = newQty;
-            existing.pru = newTotalCost / newQty;
-          } else {
-            const saved = stopLossMap.get(code);
-            newPositions.push({
-              id: crypto.randomUUID(),
-              portfolioId: currentPortfolioId,
-              code: t.code,
-              name: t.name,
-              quantity: t.quantity,
-              totalCost,
-              pru: totalCost / t.quantity,
-              currency: t.currency,
-              sector: t.sector,
-              ...saved,
-            });
-          }
-        } else if (t.type === "vente") {
-          const existing = newPositions.find(p => (p.code || "").trim().toUpperCase() === code);
-          if (!existing || existing.quantity < t.quantity) {
-            console.warn(`RecalcPRU: vente ignorée (position insuffisante) pour ${t.code}`);
-            continue;
-          }
-          const totalSale = t.quantity * convertedPrice - (t.fees || 0) - (t.tff || 0);
-          const totalPurchase = t.quantity * existing.pru;
-          const gainLoss = totalSale - totalPurchase;
-
-          const purchaseTx = txs.filter(tx => tx.code === t.code && tx.type === "achat")
-            .sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-          const purchaseDate = new Date(purchaseTx?.date || t.date);
-          const saleDate = new Date(t.date);
-          const dividends = txs
-            .filter(tx => tx.code === t.code && tx.type === "dividende"
-              && new Date(tx.date) >= purchaseDate && new Date(tx.date) <= saleDate)
-            .reduce((sum, tx) => sum + (tx.unitPrice * tx.quantity * (tx.conversionRate || 1) - ((tx as any).tax || 0)), 0);
-
-          newClosedPositions.push({
-            id: crypto.randomUUID(),
-            portfolioId: currentPortfolioId,
-            code: t.code,
-            name: t.name,
-            purchaseDate: purchaseTx?.date || t.date,
-            saleDate: t.date,
-            quantity: t.quantity,
-            pru: existing.pru,
-            averageSalePrice: totalSale / t.quantity,
-            totalPurchase,
-            totalSale,
-            gainLoss,
-            gainLossPercent: totalPurchase > 0 ? (gainLoss / totalPurchase) * 100 : 0,
-            dividends,
-            sector: existing.sector,
-          });
-
-          const newQty = existing.quantity - t.quantity;
-          if (newQty === 0) newPositions.splice(newPositions.indexOf(existing), 1);
-          else { existing.quantity = newQty; existing.totalCost -= totalPurchase; }
-        }
-      }
-
-      // Recalcul du cash
-      const newCash = txs.reduce((cash, t) => {
-        const converted = t.unitPrice * (t.conversionRate || 1);
-        switch (t.type) {
-          case "depot":     return cash + t.unitPrice;
-          case "retrait":   return cash - t.unitPrice;
-          case "frais":     return cash - t.unitPrice;
-          case "interets":  return cash + t.unitPrice;
-          case "achat":     return cash - (t.quantity * converted + (t.fees || 0) + (t.tff || 0));
-          case "vente":     return cash + (t.quantity * converted - (t.fees || 0) - (t.tff || 0));
-          case "dividende": return cash + (t.quantity * converted - ((t as any).tax || 0));
-          default:          return cash;
-        }
-      }, 0);
-
-      setRecalcPRUProgress("Mise à jour en base de données...");
-      await deletePositionsByPortfolio(currentPortfolioId);
-      await deleteClosedPositionsByPortfolio(currentPortfolioId);
-      await bulkUpsertPositions(newPositions);
-      await bulkAddClosedPositions(newClosedPositions);
-      await dbUpdatePortfolio(currentPortfolioId, { cash: newCash });
-
-      setRecalcPRUProgress(`✅ Terminé — ${newPositions.length} position(s) en cours, ${newClosedPositions.length} position(s) clôturée(s) recalculées.`);
+      const state = await rebuildPortfolio(currentPortfolioId);
+      setRecalcPRUProgress(`✅ Terminé — ${state.positions.length} position(s) en cours, ${state.closedPositions.length} position(s) clôturée(s) recalculées.`);
       await refreshData();
       setTimeout(() => setRecalcPRUProgress(null), 6000);
     } catch (err: any) {
@@ -1450,7 +1073,7 @@ const recalcCashFromDB = async (portfolioId: string) => {
     if (portfolioIds.length === 0) { toast.error("Aucun portefeuille sélectionné."); return; }
 
     const label = portfolioIds.length > 1 ? `${portfolioIds.length} portefeuilles` : "1 portefeuille";
-    if (!(await confirmDialog({ description: `Recalculer les positions et liquidités depuis l'historique des transactions ?\n\n${label} — Les stop loss et cours manuels seront préservés.`, confirmLabel: "Recalculer" }))) return;
+    if (!(await confirmDialog({ description: `Recalculer les positions et liquidités depuis l'historique des transactions ?\n\n${label} — Les stop loss, cours manuels et secteurs seront préservés.`, confirmLabel: "Recalculer" }))) return;
 
     setRecalcPositionsLoading(true);
     let totalOpen = 0, totalClosed = 0;
@@ -1461,76 +1084,9 @@ const recalcCashFromDB = async (portfolioId: string) => {
         const portName = portfolios.find(p => p.id === pid)?.name || pid;
         setRecalcPositionsProgress(`${i + 1}/${portfolioIds.length} — ${portName}…`);
 
-        const [txs, existingPos] = await Promise.all([getTransactions(pid), getPositions(pid)]);
-
-        const savedMap = new Map<string, { stopLoss?: number; manualCurrentPrice?: number }>();
-        existingPos.forEach(p => {
-          savedMap.set((p.code || "").trim().toUpperCase(), { stopLoss: p.stopLoss, manualCurrentPrice: p.manualCurrentPrice });
-        });
-
-        const newPositions: DBPosition[] = [];
-        const newClosed: DBClosedPosition[] = [];
-
-        [...txs]
-          .filter(t => t.type === "achat" || t.type === "vente")
-          .sort((a, b) => {
-            const diff = parseDate(a.date) - parseDate(b.date);
-            if (diff !== 0) return diff;
-            return a.type === "achat" && b.type === "vente" ? -1 : a.type === "vente" && b.type === "achat" ? 1 : 0;
-          })
-          .forEach(t => {
-            const code = (t.code || "").trim().toUpperCase();
-            const convertedPrice = t.unitPrice * (t.conversionRate || 1);
-
-            if (t.type === "achat") {
-              const totalCost = t.quantity * convertedPrice + (t.fees || 0) + (t.tff || 0);
-              const ex = newPositions.find(p => (p.code || "").trim().toUpperCase() === code);
-              if (ex) {
-                const newTotal = ex.totalCost + totalCost;
-                const newQty = ex.quantity + t.quantity;
-                ex.totalCost = newTotal; ex.quantity = newQty; ex.pru = newTotal / newQty;
-              } else {
-                newPositions.push({ id: crypto.randomUUID(), portfolioId: pid, code: t.code, name: t.name, quantity: t.quantity, totalCost, pru: totalCost / t.quantity, currency: t.currency, sector: t.sector, ...savedMap.get(code) });
-              }
-            } else if (t.type === "vente") {
-              const ex = newPositions.find(p => (p.code || "").trim().toUpperCase() === code);
-              if (!ex || ex.quantity < t.quantity) { console.warn(`RecalcPositions: vente ignorée pour ${t.code}`); return; }
-              const totalSale = t.quantity * convertedPrice - (t.fees || 0) - (t.tff || 0);
-              const totalPurchase = t.quantity * ex.pru;
-              const gainLoss = totalSale - totalPurchase;
-              const purchaseTx = txs.filter(tx => tx.code === t.code && tx.type === "achat").sort((a, b) => parseDate(a.date) - parseDate(b.date))[0];
-              const purchaseDate = new Date(purchaseTx?.date || t.date);
-              const saleDate = new Date(t.date);
-              const dividends = txs.filter(tx => tx.code === t.code && tx.type === "dividende" && new Date(tx.date) >= purchaseDate && new Date(tx.date) <= saleDate).reduce((s, tx) => s + (tx.unitPrice * tx.quantity * (tx.conversionRate || 1) - ((tx as any).tax || 0)), 0);
-              newClosed.push({ id: crypto.randomUUID(), portfolioId: pid, code: t.code, name: t.name, purchaseDate: purchaseTx?.date || t.date, saleDate: t.date, quantity: t.quantity, pru: ex.pru, averageSalePrice: totalSale / t.quantity, totalPurchase, totalSale, gainLoss, gainLossPercent: totalPurchase > 0 ? (gainLoss / totalPurchase) * 100 : 0, dividends, sector: ex.sector });
-              const newQty = ex.quantity - t.quantity;
-              if (newQty === 0) newPositions.splice(newPositions.indexOf(ex), 1);
-              else { ex.quantity = newQty; ex.totalCost -= totalPurchase; }
-            }
-          });
-
-        const newCash = txs.reduce((cash, t) => {
-          const c = t.unitPrice * (t.conversionRate || 1);
-          switch (t.type) {
-            case "depot":     return cash + t.unitPrice;
-            case "retrait":   return cash - t.unitPrice;
-            case "frais":     return cash - t.unitPrice;
-            case "interets":  return cash + t.unitPrice;
-            case "achat":     return cash - (t.quantity * c + (t.fees || 0) + (t.tff || 0));
-            case "vente":     return cash + (t.quantity * c - (t.fees || 0) - (t.tff || 0));
-            case "dividende": return cash + (t.quantity * c - ((t as any).tax || 0));
-            default:          return cash;
-          }
-        }, 0);
-
-        await deletePositionsByPortfolio(pid);
-        await deleteClosedPositionsByPortfolio(pid);
-        await bulkUpsertPositions(newPositions);
-        await bulkAddClosedPositions(newClosed);
-        await dbUpdatePortfolio(pid, { cash: newCash });
-
-        totalOpen += newPositions.length;
-        totalClosed += newClosed.length;
+        const state = await rebuildPortfolio(pid);
+        totalOpen += state.positions.length;
+        totalClosed += state.closedPositions.length;
       }
 
       setRecalcPositionsProgress(`✅ Terminé — ${totalOpen} position(s) en cours, ${totalClosed} clôturée(s) recalculées.`);

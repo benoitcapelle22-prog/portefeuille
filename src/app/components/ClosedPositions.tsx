@@ -5,6 +5,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Transaction } from "./TransactionForm";
 import { Search, X, Eye, EyeOff, ChevronUp, ChevronDown, ChevronsUpDown, ChevronLeft, ChevronRight } from "lucide-react";
+import { netDividend, normalizeCode } from "../utils/positions";
 import { formatCurrency as formatCurrencyUtil, formatDate as formatDateUtil, formatSignedPercent } from "../utils/format";
 
 export interface ClosedPosition {
@@ -214,11 +215,10 @@ function ByTitleView({ closedPositions, transactions, portfolioCurrency, showSec
 
     for (const t of transactions) {
       if (t.type !== "dividende") continue;
-      const key = (t.code || "").trim().toUpperCase();
-      const rowKey = Object.keys(map).find(k => k.trim().toUpperCase() === key);
+      const key = normalizeCode(t.code);
+      const rowKey = Object.keys(map).find(k => normalizeCode(k) === key);
       if (rowKey) {
-        const amount = t.quantity * t.unitPrice * (t.conversionRate || 1);
-        map[rowKey].dividends += amount;
+        map[rowKey].dividends += netDividend(t);
       }
     }
 
@@ -281,7 +281,7 @@ function ByTitleView({ closedPositions, transactions, portfolioCurrency, showSec
               <Th col="totalSale" className="text-right">Montant vente</Th>
               <Th col="gainLoss" className="text-right">+/- Value ({portfolioCurrency})</Th>
               <Th col="gainLossPercent" className="text-right">+/- Value %</Th>
-              <Th col="dividends" className="text-right">Dividendes</Th>
+              <Th col="dividends" className="text-right">Dividendes nets</Th>
               <Th col="totalWithDiv" className="text-right">Total (div. inclus)</Th>
             </TableRow>
           </TableHeader>

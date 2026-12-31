@@ -4,9 +4,9 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
-import { supabase } from "../supabase";
 import { Transaction } from "./TransactionForm";
 import { Portfolio } from "./PortfolioSelector";
+import { grossAmount, netDividend } from "../utils/positions";
 
 export type DividendRow = {
   id: string;
@@ -28,7 +28,8 @@ type Props = {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   dividend: DividendRow | null;
-  onSaved?: (updated: DividendRow) => void;
+  /** Enregistre la modification et recalcule le portefeuille. */
+  onSaved?: (updated: DividendRow) => void | Promise<void>;
   onCreate?: (div: Omit<Transaction, "id">, portfolioId?: string) => void;
   portfolios?: Portfolio[];
   currentPortfolioId?: string;
@@ -106,8 +107,9 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
   const taxVal    = evalMathExpr(taxInput);
 
   const grossInCurrency = qty * div;
-  const grossConverted  = isForeignCurrency ? grossInCurrency * convRate : grossInCurrency;
-  const net             = grossConverted - taxVal;
+  const amounts = { type: "dividende" as const, quantity: qty, unitPrice: div, conversionRate: isForeignCurrency ? convRate : 1, tax: taxVal };
+  const grossConverted  = grossAmount(amounts);
+  const net             = netDividend(amounts);
   const hasValues       = qty > 0 && div > 0;
 
   const changed = isCreateMode || JSON.stringify(form) !== JSON.stringify(initial);
@@ -125,46 +127,20 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
           quantity: qty,
           unitPrice: div,
           fees: 0, tff: 0,
-          currency: form.currency,
+          currency: form.currency as Transaction["currency"],
           conversionRate: isForeignCurrency ? convRate : 1,
           tax: taxVal,
         }, selectedPortfolioId);
         onOpenChange(false);
       } else {
-        const patch = {
-          date: form.date,
+        await onSaved?.({
+          ...(form as DividendRow),
           code: form.code.trim().toUpperCase(),
-          name: form.name,
-          type: "dividende",
           quantity: qty,
-          unit_price: div,
-          currency: form.currency,
-          conversion_rate: isForeignCurrency ? convRate : 1,
+          unitPrice: div,
+          conversionRate: isForeignCurrency ? convRate : 1,
           tax: taxVal,
-        };
-
-        const { data, error } = await supabase
-          .from("transactions")
-          .update(patch)
-          .eq("id", (form as DividendRow).id)
-          .select("*")
-          .single();
-
-        if (error) throw error;
-        const mapped: DividendRow = {
-          id: data.id,
-          date: data.date,
-          code: data.code,
-          name: data.name,
-          type: "dividende",
-          quantity: data.quantity,
-          unitPrice: data.unit_price,
-          currency: data.currency,
-          conversionRate: data.conversion_rate,
-          tax: data.tax,
-          portfolioCode: data.portfolio_code,
-        };
-        onSaved?.(mapped);
+        });
         onOpenChange(false);
       }
     } catch (e: any) {

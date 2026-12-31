@@ -4,7 +4,6 @@ import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
-import { supabase } from "../supabase";
 
 export type TxType = "achat" | "vente" | "dividende" | "depot" | "retrait" | "frais" | "interets";
 
@@ -35,7 +34,8 @@ type Props = {
   portfolios?: PortfolioOption[];
 
   // callback pour mettre à jour la ligne dans l’UI
-  onSaved: (updated: TransactionRow) => void;
+  /** Enregistre la modification et recalcule le portefeuille. */
+  onSaved: (updated: TransactionRow) => void | Promise<void>;
 };
 
 export function EditTransactionDialog({ open, onOpenChange, transaction, portfolios, onSaved }: Props) {
@@ -62,33 +62,7 @@ export function EditTransactionDialog({ open, onOpenChange, transaction, portfol
     setError(null);
 
     try {
-      const patch: Record<string, any> = {
-        date: form.date,
-        code: form.code?.toUpperCase(),
-        name: form.name,
-        type: form.type,
-        quantity: Number(form.quantity) || 0,
-        unit_price: Number(form.unitPrice) || 0,
-        fees: Number(form.fees) || 0,
-        tff: Number(form.tff) || 0,
-        currency: form.currency,
-        conversion_rate: Number(form.conversionRate) || 1,
-        tax: form.type === "dividende" ? (form.tax ?? null) : null,
-        sector: form.sector ?? null,
-      };
-
-      if (form.portfolioId) {
-        patch.portfolio_id = form.portfolioId;
-      }
-
-      const { error } = await supabase
-        .from("transactions")
-        .update(patch)
-        .eq("id", form.id);
-
-      if (error) throw error;
-
-      onSaved({ ...form, code: form.code?.toUpperCase() });
+      await onSaved({ ...form, code: form.code?.toUpperCase() });
       onOpenChange(false);
     } catch (e: any) {
       setError(String(e?.message ?? e));

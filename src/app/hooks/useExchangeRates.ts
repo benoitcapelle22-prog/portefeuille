@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { getSetting, setSetting } from "../db";
 
 interface ExchangeRates {
@@ -115,9 +115,9 @@ if (cached) {
   }, []);
 
   // Retourne le taux de change : 1 EUR = ? devise
-  const getConversionRate = (currency: string): number => {
+  const getConversionRate = useCallback((currency: string): number => {
     return rates[currency as keyof ExchangeRates] || 1;
-  };
+  }, [rates]);
 
   return {
     rates,

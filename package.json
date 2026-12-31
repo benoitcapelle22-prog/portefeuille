@@ -6,7 +6,9 @@
   "scripts": {
     "build": "vite build",
     "dev": "vite",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@radix-ui/react-accordion": "1.2.3",
@@ -62,10 +64,16 @@
     "yahoo-finance2": "^3.13.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@tailwindcss/vite": "4.1.12",
+    "@types/react": "^18.3.33",
+    "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "4.7.0",
+    "fake-indexeddb": "^6.2.9",
     "tailwindcss": "4.1.12",
-    "vite": "6.4.3"
+    "typescript": "5.9",
+    "vite": "6.4.3",
+    "vitest": "^3.2.7"
   },
   "peerDependencies": {
     "react": "18.3.1",
