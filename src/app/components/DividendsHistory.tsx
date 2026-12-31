@@ -207,6 +207,8 @@ export function DividendsHistory({ transactions, portfolioCurrency = "EUR", onNe
       currency: d.currency,
       conversionRate: d.conversionRate,
       tax: d.tax ?? 0,
+      foreignTax: d.foreignTax,
+      taxCountry: d.taxCountry,
       portfolioCode: d.portfolioCode ?? undefined,
     };
     setEditing(row);

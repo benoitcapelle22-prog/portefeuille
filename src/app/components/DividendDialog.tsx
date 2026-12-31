@@ -9,6 +9,8 @@ import { Transaction } from "./TransactionForm";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 import { useRateForDate } from "../hooks/useRateForDate";
 import { RateHint } from "./RateHint";
+import { DividendTaxFields, parseForeignTax } from "./DividendTaxFields";
+import { usePortfolio } from "./PortfolioLayout";
 import { formatCurrency } from "../utils/format";
 import { rateToInput, type Currency } from "../utils/fx";
 import { toast } from "sonner";
@@ -35,6 +37,8 @@ export interface DividendDialogProps {
     unitPrice?: number;    // div/action en devise de l'action
     conversionRate?: number; // convention : 1 devise = ? portefeuille (direct, pas d'inversion)
     tax?: number;
+    foreignTax?: number | null;
+    taxCountry?: string | null;
     currency?: string;
   };
 }
@@ -79,6 +83,11 @@ export function DividendDialog({
   const [currency, setCurrency] = useState<Currency>("EUR");
   const [conversionRate, setConversionRate] = useState("1");
   const [tax, setTax] = useState("");
+  const [foreignTax, setForeignTax] = useState("");
+  /** null : pas encore choisi, on propose le pays déjà indiqué pour ce titre. */
+  const [chosenCountry, setChosenCountry] = useState<string | null>(null);
+  const { countryOf } = usePortfolio();
+  const country = chosenCountry ?? countryOf?.(code) ?? "";
   const [selectedPortfolioId, setSelectedPortfolioId] = useState<string | undefined>(
     currentPortfolio?.id ?? initialData?.portfolioId
   );
@@ -108,6 +117,7 @@ export function DividendDialog({
       setDate(new Date().toISOString().split("T")[0]);
       setCode(""); setName(""); setQuantity(""); setDivPerShare("");
       setCurrency(portfolioCurrency); setConversionRate("1"); setTax("");
+      setForeignTax(""); setChosenCountry(null);
       setSelectedPortfolioId(currentPortfolio?.id ?? initialData?.portfolioId);
       rateTouchedRef.current = false;
       storedRateRef.current = null;
@@ -132,6 +142,8 @@ export function DividendDialog({
         if (initialData.date)              setDate(initialData.date);
         if (initialData.unitPrice != null) setDivPerShare(String(initialData.unitPrice));
         if (initialData.tax       != null) setTax(String(initialData.tax));
+        setForeignTax(initialData.foreignTax != null ? String(initialData.foreignTax) : "");
+        setChosenCountry(initialData.taxCountry || null);
         const cur = (initialData.currency as Currency) || portfolioCurrency;
         setCurrency(cur);
         // Convention stockée = convention affichée (1 devise = ? portefeuille) → pas d'inversion
@@ -196,6 +208,10 @@ export function DividendDialog({
       currency,
       conversionRate: storedConvRate,
       tax: taxVal,
+      ...(countryOf ? {
+        taxCountry: country || null,
+        foreignTax: country && country !== "FR" ? parseForeignTax(foreignTax) : null,
+      } : {}),
     };
 
     if (isEditMode && initialData?.editId && onEditTransaction) {
@@ -311,6 +327,11 @@ export function DividendDialog({
                 }}
                 className="h-8 text-sm" />
             </div>
+
+            {countryOf && (
+              <DividendTaxFields country={country} foreignTax={foreignTax} tax={taxVal} symbol={portSymbol}
+                onCountry={setChosenCountry} onForeignTax={setForeignTax} />
+            )}
 
             {isForeignCurrency && (
               <div className="space-y-1 col-span-2">

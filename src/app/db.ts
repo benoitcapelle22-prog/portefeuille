@@ -54,6 +54,8 @@ export function mapTransaction(row: any): DBTransaction {
     tax: Number(row.tax ?? 0),
     sector: row.sector,
     portfolioToEurRate: row.portfolio_to_eur_rate != null ? Number(row.portfolio_to_eur_rate) : undefined,
+    foreignTax: row.foreign_tax != null ? Number(row.foreign_tax) : row.foreign_tax,
+    taxCountry: row.tax_country,
   };
 }
 
@@ -193,6 +195,14 @@ export async function getTransactions(portfolioId?: string): Promise<DBTransacti
   return allRows.map(mapTransaction);
 }
 
+/** Colonnes du script supabase/04 : omises tant qu'elles n'existent pas, sinon la base refuserait la ligne. */
+export function dividendTaxToRow(tx: Pick<DBTransaction, 'foreignTax' | 'taxCountry'>) {
+  return {
+    ...(tx.foreignTax !== undefined ? { foreign_tax: tx.foreignTax } : {}),
+    ...(tx.taxCountry !== undefined ? { tax_country: tx.taxCountry } : {}),
+  };
+}
+
 export async function addTransaction(tx: DBTransaction): Promise<void> {
   const { error } = await supabase.from('transactions').insert({
     id: tx.id,
@@ -210,6 +220,7 @@ export async function addTransaction(tx: DBTransaction): Promise<void> {
     tax: tx.tax ?? 0,
     sector: tx.sector,
     portfolio_to_eur_rate: tx.portfolioToEurRate ?? null,
+    ...dividendTaxToRow(tx),
   });
   if (error) throw error;
 }
@@ -231,6 +242,7 @@ export function transactionToRow(tx: DBTransaction) {
     tax: tx.tax ?? 0,
     sector: tx.sector,
     portfolio_to_eur_rate: tx.portfolioToEurRate ?? null,
+    ...dividendTaxToRow(tx),
   };
 }
 

@@ -7,6 +7,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Transaction } from "./TransactionForm";
 import { Portfolio } from "./PortfolioSelector";
 import { grossAmount, netDividend } from "../utils/positions";
+import { DividendTaxFields, parseForeignTax } from "./DividendTaxFields";
+import { usePortfolio } from "./PortfolioLayout";
 
 export type DividendRow = {
   id: string;
@@ -19,6 +21,8 @@ export type DividendRow = {
   currency: string;
   conversionRate: number;
   tax?: number | null;
+  foreignTax?: number | null;
+  taxCountry?: string | null;
   portfolioCode?: string;
 };
 
@@ -82,12 +86,15 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [taxInput, setTaxInput] = useState(String(dividend?.tax ?? 0));
+  const [foreignTax, setForeignTax] = useState("");
+  const { countryOf } = usePortfolio();
 
   useEffect(() => {
     if (open) {
       const d = dividend ?? { ...BLANK, code: initialCode ?? "", name: initialName ?? "" };
       setForm(d);
       setTaxInput(String((d as any).tax ?? 0));
+      setForeignTax(d.foreignTax != null ? String(d.foreignTax) : "");
       setSelectedPortfolioId(currentPortfolioId);
       setError(null);
     }
@@ -114,6 +121,12 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
 
   const changed = isCreateMode || JSON.stringify(form) !== JSON.stringify(initial);
 
+  const country = form.taxCountry || countryOf?.(form.code) || "";
+  const taxFields = countryOf ? {
+    taxCountry: country || null,
+    foreignTax: country && country !== "FR" ? parseForeignTax(foreignTax) : null,
+  } : {};
+
   const save = async () => {
     setSaving(true);
     setError(null);
@@ -130,6 +143,7 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
           currency: form.currency as Transaction["currency"],
           conversionRate: isForeignCurrency ? convRate : 1,
           tax: taxVal,
+          ...taxFields,
         }, selectedPortfolioId);
         onOpenChange(false);
       } else {
@@ -140,6 +154,7 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
           unitPrice: div,
           conversionRate: isForeignCurrency ? convRate : 1,
           tax: taxVal,
+          ...taxFields,
         });
         onOpenChange(false);
       }
@@ -234,6 +249,11 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
                 className="h-8 text-sm"
               />
             </div>
+            {countryOf && (
+              <DividendTaxFields country={country} foreignTax={foreignTax} tax={taxVal} symbol={portSymbol}
+                onCountry={c => set("taxCountry", c)}
+                onForeignTax={text => { setForeignTax(text); set("foreignTax", parseForeignTax(text)); }} />
+            )}
             {isForeignCurrency && (
               <div className="space-y-1 col-span-2">
                 <Label className="text-xs">Taux de change — 1 {form.currency} = ? {portfolioCurrency}</Label>

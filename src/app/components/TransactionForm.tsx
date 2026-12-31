@@ -22,6 +22,12 @@ export interface Transaction {
   currency: "EUR" | "USD" | "GBP" | "GBX" | "CHF" | "JPY" | "CAD" | "DKK" | "SEK";
   conversionRate: number;
   tax?: number;
+  /**
+   * Dividendes : part de `tax` retenue à l'étranger, et pays de la société (code ISO).
+   * null : non précisé ; undefined : colonne absente de la base (script supabase/04 pas encore exécuté).
+   */
+  foreignTax?: number | null;
+  taxCountry?: string | null;
   portfolioCode?: string;
   sector?: string;
   portfolioToEurRate?: number;

@@ -7,7 +7,7 @@ create table transactions (
   id uuid primary key, portfolio_id uuid not null references portfolios(id) on delete cascade,
   date text not null, code text, name text, type text, quantity numeric, unit_price numeric,
   fees numeric, tff numeric, currency text, conversion_rate numeric, tax numeric, sector text,
-  portfolio_to_eur_rate numeric, created_at timestamptz default now()
+  portfolio_to_eur_rate numeric, foreign_tax numeric, tax_country text, created_at timestamptz default now()
 );
 create table positions (
   id uuid primary key, portfolio_id uuid not null references portfolios(id) on delete cascade,

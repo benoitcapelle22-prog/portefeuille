@@ -93,6 +93,8 @@ import {
   describeOversizedSale,
   findNewOversizedSales,
 } from "../utils/importPlan";
+import { countriesByCode, type FiscalAccount } from "../utils/fiscal";
+import { dividendTaxToRow } from "../db";
 
 const cashSettings = (p: Portfolio): CashSettings =>
   ({ currency: p.currency || "EUR", cashByCurrencySince: p.fees?.cashByCurrencySince });
@@ -124,6 +126,10 @@ export interface PortfolioContextType {
   handleImportTransactions: (transactions: ImportedRow[]) => Promise<{ added: number; skipped: number; ratesFilled: number }>;
   handleDeleteTransaction: (id: string) => Promise<void>;
   handleEditTransaction: (updated: Transaction) => Promise<void>;
+  /** Comptes affichés et leurs transactions telles qu'enregistrées, sans conversion. */
+  accounts: FiscalAccount[];
+  /** Pays déjà indiqué pour un titre ; undefined si la base n'a pas encore les colonnes du script 04. */
+  countryOf: ((code: string) => string) | undefined;
   findTransaction: (id: string) => Transaction | undefined;
   handlePositionAction: (action: 'achat' | 'vente' | 'dividende', position: Position, portfolioId?: string) => void;
   /** Renvoie faux si rien n'a été enregistré. */
@@ -462,6 +468,18 @@ export function PortfolioLayout() {
     return portfolioData[currentPortfolioId] ?? { transactions: [], positions: [], closedPositions: [] };
   }, [currentPortfolioId, portfolioData, portfolios, getConversionRate]);
 
+  const accounts = useMemo<FiscalAccount[]>(() => portfolios
+    .filter(p => currentPortfolioId === "ALL" || p.id === currentPortfolioId)
+    .map(portfolio => ({ portfolio, transactions: portfolioData[portfolio.id]?.transactions ?? [] })),
+  [currentPortfolioId, portfolioData, portfolios]);
+
+  const countryOf = useMemo(() => {
+    const all = Object.values(portfolioData).flatMap(d => d.transactions);
+    if (!all.some(t => t.foreignTax !== undefined)) return undefined;
+    const countries = countriesByCode(all);
+    return (code: string) => countries.get(normalizeCode(code)) ?? "";
+  }, [portfolioData]);
+
   // Première opération, seulement si une devise étrangère est en jeu : sinon aucun taux passé n'est utile
   const fxFrom = useMemo(() => {
     const all = Object.values(portfolioData).flatMap(d => d.transactions);
@@ -778,6 +796,7 @@ export function PortfolioLayout() {
       tax: updated.type === "dividende" ? (updated.tax ?? null) : null,
       sector: updated.sector ?? null,
     };
+    if (updated.type === "dividende") Object.assign(patch, dividendTaxToRow(updated));
     if (portfolioChanged) patch.portfolio_id = effectivePortfolioId;
     // Le taux vers l'EUR dépend de la date et de la devise du portefeuille
     const currencyOf = (id: string) => portfolios.find(p => p.id === id)?.currency || "EUR";
@@ -990,6 +1009,8 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
     handleUpdatePortfolio,
     handleDeletePortfolio,
     handleEditTransaction,
+    accounts,
+    countryOf,
     findTransaction,
     setCurrentPortfolioId,
     handleAddTransaction,
@@ -1180,7 +1201,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
           <div className="flex items-center gap-3">
             <TrendingUp className="size-6 sm:size-8 text-primary shrink-0" />
             <h1 className="text-lg sm:text-2xl md:text-3xl leading-tight">Suivi de Portefeuille Boursier</h1>
-            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.30</span>
+            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.31</span>
           </div>
 
           <PortfolioSelector

@@ -534,6 +534,7 @@ export function transactionToEur<T extends Transaction>(t: T, toEur: number): T 
     fees: (t.fees || 0) * toEur,
     tff: (t.tff || 0) * toEur,
     ...(t.tax !== undefined ? { tax: t.tax * toEur } : {}),
+    ...(t.foreignTax != null ? { foreignTax: t.foreignTax * toEur } : {}),
   };
 }
 

@@ -20,6 +20,7 @@ import {
   DialogTrigger,
   DialogFooter,
 } from "./ui/dialog";
+import { taxRegimeOf, type TaxRegime } from "../utils/fiscal";
 import { Plus, Trash2, Settings, Edit, Wallet, GripVertical } from "lucide-react";
 
 export interface PortfolioFees {
@@ -31,6 +32,8 @@ export interface PortfolioFees {
    * Rangée ici car cette colonne JSON accepte un nouveau réglage sans modifier la base.
    */
   cashByCurrencySince?: string;
+  /** Type fiscal ; absent : déduit du nom du compte (voir `taxRegimeOf`). */
+  taxRegime?: TaxRegime;
 }
 
 export interface Portfolio {
@@ -43,6 +46,28 @@ export interface Portfolio {
   position?: number;
   cash?: number; // Liquidités disponibles
   maxRiskPercent?: number; // % risque maximum autorisé (Trading uniquement)
+}
+
+/** Type fiscal du compte, utilisé seulement par la vue « Fiscal France ». */
+function TaxRegimeField({ id, form, onChange }: {
+  id: string;
+  form: { name: string; code: string; category: Portfolio["category"]; taxRegime: TaxRegime | "" };
+  onChange: (regime: TaxRegime) => void;
+}) {
+  const guessed = taxRegimeOf({ ...form, fees: { defaultFeesPercent: 0, defaultFeesMin: 0, defaultTFF: 0 } });
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={id}>Type fiscal</Label>
+      <Select value={form.taxRegime || guessed} onValueChange={(v: TaxRegime) => onChange(v)}>
+        <SelectTrigger id={id}><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="cto">Compte-titres</SelectItem>
+          <SelectItem value="pea">PEA</SelectItem>
+          <SelectItem value="none">Non calculé (crypto, autre)</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+  );
 }
 
 /** Active les soldes par devise d'un compte, à partir d'une date. */
@@ -134,6 +159,7 @@ export function PortfolioSelector({
     defaultTFF: "0",
     maxRiskPercent: "1",
     cashByCurrencySince: "",
+    taxRegime: "" as TaxRegime | "",
   });
 
   const currentPortfolio = portfolios?.find(p => p.id === currentPortfolioId);
@@ -149,6 +175,7 @@ export function PortfolioSelector({
       defaultTFF: "0",
       maxRiskPercent: "1",
       cashByCurrencySince: "",
+      taxRegime: "",
     });
   };
 
@@ -164,6 +191,7 @@ export function PortfolioSelector({
         defaultTFF: (currentPortfolio.fees.defaultTFF ?? 0).toString(),
         maxRiskPercent: (currentPortfolio.maxRiskPercent ?? 1).toString(),
         cashByCurrencySince: currentPortfolio.fees.cashByCurrencySince ?? "",
+        taxRegime: currentPortfolio.fees.taxRegime ?? "",
       });
     }
   };
@@ -182,6 +210,7 @@ export function PortfolioSelector({
         defaultTFF: (portfolio.fees.defaultTFF ?? 0).toString(),
         maxRiskPercent: (portfolio.maxRiskPercent ?? 1).toString(),
         cashByCurrencySince: portfolio.fees.cashByCurrencySince ?? "",
+        taxRegime: portfolio.fees.taxRegime ?? "",
       });
       setIsListDialogOpen(false);
       setIsEditDialogOpen(true);
@@ -219,6 +248,7 @@ export function PortfolioSelector({
         defaultFeesMin: parseFloat(formData.defaultFeesMin) || 0,
         defaultTFF: parseFloat(formData.defaultTFF) || 0,
         ...(formData.cashByCurrencySince ? { cashByCurrencySince: formData.cashByCurrencySince } : {}),
+        ...(formData.taxRegime ? { taxRegime: formData.taxRegime } : {}),
       },
       maxRiskPercent: formData.category === "Trading" ? (parseFloat(formData.maxRiskPercent) || 1) : undefined,
     });
@@ -243,6 +273,7 @@ export function PortfolioSelector({
         defaultFeesMin: parseFloat(formData.defaultFeesMin) || 0,
         defaultTFF: parseFloat(formData.defaultTFF) || 0,
         ...(formData.cashByCurrencySince ? { cashByCurrencySince: formData.cashByCurrencySince } : {}),
+        ...(formData.taxRegime ? { taxRegime: formData.taxRegime } : {}),
       },
       maxRiskPercent: formData.category === "Trading" ? (parseFloat(formData.maxRiskPercent) || 1) : undefined,
     });
@@ -417,6 +448,8 @@ export function PortfolioSelector({
                 )}
               </div>
             </div>
+
+            <TaxRegimeField id="create-tax-regime" form={formData} onChange={(taxRegime) => setFormData({ ...formData, taxRegime })} />
 
             <CashByCurrencyField
               id="create-cash-by-currency"
@@ -663,6 +696,8 @@ export function PortfolioSelector({
                     )}
                   </div>
                 </div>
+
+                <TaxRegimeField id="edit-tax-regime" form={formData} onChange={(taxRegime) => setFormData({ ...formData, taxRegime })} />
 
                 <CashByCurrencyField
                   id="edit-cash-by-currency"

@@ -281,6 +281,8 @@ export function TransactionHistory({
         currency: tx.currency,
         conversionRate: tx.conversionRate,
         tax: (tx as any).tax ?? 0,
+        foreignTax: tx.foreignTax,
+        taxCountry: tx.taxCountry,
         portfolioId,
       });
       setDividendOpen(true);
