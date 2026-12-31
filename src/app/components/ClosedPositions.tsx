@@ -7,7 +7,6 @@ import { Transaction } from "./TransactionForm";
 import { Search, X, Eye, EyeOff, ChevronUp, ChevronDown, ChevronsUpDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { netDividend, normalizeCode } from "../utils/positions";
 import { FxGain } from "./FxGain";
-import { FiscalFrance } from "./FiscalFrance";
 import { formatCurrency as formatCurrencyUtil, formatDate as formatDateUtil, formatSignedPercent } from "../utils/format";
 
 export interface ClosedPosition {
@@ -371,7 +370,7 @@ function ByTitleView({ closedPositions, transactions, portfolioCurrency, showSec
 // ── Composant principal ──────────────────────────────────────
 
 export function ClosedPositions({ closedPositions, transactions, portfolioCurrency = 'EUR' }: ClosedPositionsProps) {
-  const [view, setView] = useState<"operations" | "titres" | "fiscal">("operations");
+  const [view, setView] = useState<"operations" | "titres">("operations");
   const [yearFilter, setYearFilter] = useState<string>("all");
   const [searchFilter, setSearchFilter] = useState("");
   const [startDate, setStartDate] = useState("");
@@ -408,8 +407,8 @@ export function ClosedPositions({ closedPositions, transactions, portfolioCurren
       <CardContent>
         <div className="space-y-4 pt-4">
 
-          {/* Filtres : la vue fiscale a son propre choix d'année */}
-          {view !== "fiscal" && <div className="flex gap-2 items-center flex-wrap">
+          {/* Filtres */}
+          <div className="flex gap-2 items-center flex-wrap">
             <div className="relative flex-1 min-w-0 w-full sm:w-auto">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input type="text" placeholder="Rechercher par code ou nom..." value={searchFilter}
@@ -433,11 +432,11 @@ export function ClosedPositions({ closedPositions, transactions, portfolioCurren
                 <X className="h-4 w-4 mr-1" />Réinitialiser
               </Button>
             )}
-          </div>}
+          </div>
 
           {/* Sélecteur de vue */}
           <div className="flex gap-2 items-center">
-            {(["operations", "titres", "fiscal"] as const).map(v => (
+            {(["operations", "titres"] as const).map(v => (
               <button
                 key={v}
                 onClick={() => setView(v)}
@@ -447,12 +446,12 @@ export function ClosedPositions({ closedPositions, transactions, portfolioCurren
                     : "border-border bg-background text-muted-foreground hover:border-muted-foreground"
                 }`}
               >
-                {v === "operations" ? "Par opération" : v === "titres" ? "Par titre (avec dividendes)" : "Fiscal France"}
+                {v === "operations" ? "Par opération" : "Par titre (avec dividendes)"}
               </button>
             ))}
           </div>
 
-          {view === "fiscal" ? <FiscalFrance /> : view === "operations"
+          {view === "operations"
             ? <ByOperationView closedPositions={filteredPositions} portfolioCurrency={portfolioCurrency} showSector={showSector} />
             : <ByTitleView closedPositions={filteredPositions} transactions={filteredTransactions} portfolioCurrency={portfolioCurrency} showSector={showSector} />
           }

@@ -4,11 +4,11 @@ import { getSetting, setSetting } from "../db";
 import { loadRates } from "../../services/fxHistory";
 import type { RateTable } from "../utils/fx";
 import {
-  COUNTRIES, computeFiscalYear, doubtfulRates, fiscalYears, isIncomplete, taxRegimeOf,
+  COUNTRIES, computeFiscalYear, doubtfulRates, fiscalYears, isIncomplete, isWithheldTooHigh, taxRegimeOf,
   type DoubtfulRate, type FiscalDividend, type FiscalSale, type RateDecision, type RateDecisions,
 } from "../utils/fiscal";
 import { formatCurrency, formatDate, formatNumberRange } from "../utils/format";
-import { toIsoDate } from "../utils/positions";
+import { normalizeCode, toIsoDate } from "../utils/positions";
 import { Button } from "./ui/button";
 import { DividendDialog } from "./DividendDialog";
 import { usePortfolio } from "./PortfolioLayout";
@@ -57,11 +57,19 @@ function DividendLine({ dividend: d, showAccount, onComplete }: { dividend: Fisc
     <Line title={<>{d.name || d.code} · {formatDate(d.date)}{showAccount && ` · ${d.account}`}</>}
       amount={d.doubtful.length > 0 ? <ToCheck /> : <>{incomplete && <span className="text-amber-600">À compléter · </span>}{euros(d.gross)}</>}>
       <Row label={<>Brut{d.currency !== "EUR" && `, à ${rateText(d.rate)}`}</>} value={euros(d.gross)} />
-      {d.withheld !== undefined && <Row label="Retenue étrangère" value={euros(d.withheld)} />}
+      {d.withheld !== undefined && <Row label={`Retenue étrangère${d.withheldGuessed ? " (impôt saisi)" : ""}`} value={euros(d.withheld)} />}
       {d.withheld !== undefined && <Row label="Net de retenue étrangère" value={euros(d.gross - d.withheld)} />}
+      {d.countryGuessed && (
+        <p>
+          {COUNTRIES[d.country!]} : proposé d'après la place boursière.
+          {!incomplete && onComplete && <button type="button" className="ml-1 text-sm underline" onClick={onComplete}>Confirmer ou corriger</button>}
+        </p>
+      )}
       {incomplete && (
         <p>
-          {d.country ? "L'impôt retenu à l'étranger n'est pas indiqué." : "Le pays de la société n'est pas indiqué."}
+          {!d.country ? "Le pays de la société n'est pas indiqué."
+            : isWithheldTooHigh(d) ? "Plus de 35 % du brut : l'impôt saisi contient sans doute aussi l'impôt français."
+            : "L'impôt retenu à l'étranger n'est pas indiqué."}
           {onComplete && <button type="button" className="ml-1 text-sm underline" onClick={onComplete}>Compléter</button>}
         </p>
       )}
@@ -176,6 +184,7 @@ export function FiscalFrance() {
   const salesOut = result.sales.filter(s => s.doubtful.length > 0).length;
   const dividendsOut = result.dividends.filter(d => d.doubtful.length > 0).length;
   const showAccount = counted.length > 1;
+  const guessed = new Set(result.dividends.filter(d => d.countryGuessed).map(d => normalizeCode(d.code))).size;
   const byCountry = new Map<string, FiscalDividend[]>();
   for (const d of result.dividends) byCountry.set(d.country ?? "", [...(byCountry.get(d.country ?? "") ?? []), d]);
 
@@ -222,6 +231,9 @@ export function FiscalFrance() {
               {plural(result.incompleteDividends, "dividende à compléter", "dividendes à compléter")} : pays ou retenue étrangère
             </p>
           )}
+          {guessed > 0 && (
+            <p className="text-xs text-muted-foreground">{plural(guessed, "pays proposé", "pays proposés")} d'après la place boursière, à vérifier</p>
+          )}
           {!countryOf && result.dividends.length > 0 && (
             <p className="text-xs text-muted-foreground">Pour indiquer le pays et la retenue, exécute d'abord le script Supabase 04_retenue_dividendes.sql.</p>
           )}
@@ -249,6 +261,7 @@ export function FiscalFrance() {
           <li>Compté : {names(counted)}.{excluded.length > 0 && ` Non compté (PEA ou autre règle) : ${names(excluded)}.`}</li>
           <li>Chaque achat et chaque vente est converti au taux de sa date. Le prix d'achat est le prix moyen, compte par compte.</li>
           <li>Non compris : pertes des années passées, crédit d'impôt utilisable, gains de change sur les liquidités.</li>
+          <li>Le pays proposé est celui de la place boursière, sauf exceptions connues. Seul le siège de la société compte.</li>
           <li>Une division d'action ou un transfert entre comptes peut fausser le résultat.</li>
           <li>Sert à préparer et à contrôler. L'IFU du courtier reste la référence.</li>
         </ul>

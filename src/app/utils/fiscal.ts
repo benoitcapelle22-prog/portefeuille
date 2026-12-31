@@ -65,12 +65,16 @@ export interface FiscalDividend {
   account: string;
   currency: string;
   rate: number;
-  /** Pays de la société ; absent s'il n'a été indiqué sur aucun dividende du titre. */
+  /** Pays de la société : indiqué sur un dividende du titre, sinon déduit de la place boursière. */
   country?: string;
+  /** Le pays est déduit de la place boursière, pas confirmé. */
+  countryGuessed: boolean;
   /** Montants en euros. */
   gross: number;
   /** Impôt retenu à l'étranger ; absent s'il n'est pas connu. */
   withheld?: number;
+  /** La retenue n'a pas été indiquée : c'est l'impôt saisi sur le dividende. */
+  withheldGuessed: boolean;
   doubtful: DoubtfulRate[];
 }
 
@@ -93,8 +97,18 @@ export interface FiscalYear {
   ignoredSales: Transaction[];
 }
 
-export const isIncomplete = (d: Pick<FiscalDividend, "country" | "withheld">) =>
-  !d.country || (d.country !== "FR" && d.withheld === undefined);
+/** Société étrangère sans retenue indiquée : tout l'impôt saisi est supposé retenu à l'étranger. */
+export const presumedForeignTax = (tax: number | null | undefined): number | undefined => (tax && tax > 0 ? tax : undefined);
+
+/** Part du brut au-delà de laquelle l'impôt saisi contient sans doute aussi l'impôt français (la Suisse retient 35 %). */
+export const MAX_FOREIGN_SHARE = 0.355;
+
+/** L'impôt saisi, repris comme retenue étrangère, est trop élevé pour n'être qu'étranger. */
+export const isWithheldTooHigh = (d: Pick<FiscalDividend, "gross" | "withheld" | "withheldGuessed">) =>
+  d.withheldGuessed && (d.withheld ?? 0) > d.gross * MAX_FOREIGN_SHARE;
+
+export const isIncomplete = (d: Pick<FiscalDividend, "country" | "gross" | "withheld" | "withheldGuessed">) =>
+  !d.country || (d.country !== "FR" && d.withheld === undefined) || isWithheldTooHigh(d);
 
 const accountName = (p: Portfolio) => p.code || p.name;
 const yearOf = (t: Pick<Transaction, "date">) => Number(toIsoDate(t.date).slice(0, 4));
@@ -179,9 +193,13 @@ export function computeFiscalYear(
         line.quantity -= t.quantity;
         if (line.quantity <= QUANTITY_TOLERANCE) held.delete(code);
       } else if (t.type === "dividende" && yearOf(t) === year) {
-        const country = t.taxCountry || countries.get(code);
-        const withheld = country === "FR" ? 0 : euros.foreignTax ?? undefined;
-        dividends.push({ ...base, country, gross: grossAmount(euros), withheld, doubtful: own });
+        const known = t.taxCountry || countries.get(code);
+        const country = known || guessCountry(t.code, t.name, t.currency);
+        const assumed = country && country !== "FR" && euros.foreignTax == null ? presumedForeignTax(euros.tax) : undefined;
+        const withheld = country === "FR" ? 0 : euros.foreignTax ?? assumed;
+        dividends.push({
+          ...base, country, countryGuessed: !known && !!country, gross: grossAmount(euros), withheld, withheldGuessed: assumed !== undefined, doubtful: own,
+        });
       }
     }
   }
@@ -211,6 +229,35 @@ export function doubtfulRates(result: FiscalYear): DoubtfulRate[] {
     for (const d of line.doubtful) byId.set(d.transaction.id, d);
   }
   return [...byId.values()].sort((a, b) => compareTransactions(a.transaction, b.transaction));
+}
+
+/** Place de cotation (suffixe Yahoo) → pays. Xetra compris, mais pas les places allemandes secondaires, pleines de titres étrangers. */
+const COUNTRY_BY_EXCHANGE: Record<string, string> = {
+  PA: "FR", DE: "DE", AS: "NL", BR: "BE", MI: "IT", MC: "ES", LS: "PT", L: "GB", IR: "IE", SW: "CH", VX: "CH", VI: "AT",
+  LU: "LU", CO: "DK", ST: "SE", HE: "FI", OL: "NO", TO: "CA", V: "CA", NE: "CA", T: "JP",
+};
+
+/** Sociétés connues dont le siège n'est pas dans le pays de leur place de cotation. */
+const COUNTRY_EXCEPTIONS: Record<string, string> = {
+  "AIR.PA": "NL", "AIR.DE": "NL", "STLAP.PA": "NL", "STLAM.MI": "NL", "STLA": "NL", "STMPA.PA": "NL", "STMMI.MI": "NL", "STM": "NL",
+  "RACE.MI": "NL", "RACE": "NL", "CPR.MI": "NL", "ASML": "NL", "QIA.DE": "NL", "ERF.PA": "LU", "SESG.PA": "LU", "MT.AS": "LU",
+  "TEN.MI": "LU", "LIN": "IE", "ACN": "IE", "MDT": "IE", "ETN": "IE", "SHELL.AS": "GB", "UNA.AS": "GB", "REN.AS": "GB",
+  "SHEL": "GB", "UL": "GB", "AZN": "GB", "NVO": "DK", "NVS": "CH", "SAP": "DE", "TTE": "FR", "SNY": "FR", "TM": "JP",
+  "TSM": "XX", "BABA": "XX",
+};
+
+/**
+ * Pays probable d'une société d'après sa place de cotation ; à faire vérifier, car la retenue dépend
+ * du siège. Rien pour un fonds : son pays (souvent Irlande ou Luxembourg) ne se lit pas dans la cotation.
+ */
+export function guessCountry(code: string, name = "", currency = ""): string | undefined {
+  const symbol = normalizeCode(code);
+  if (!symbol || /\b(ETF|UCITS|OPCVM|SICAV|FCP)\b/i.test(name)) return undefined;
+  if (COUNTRY_EXCEPTIONS[symbol]) return COUNTRY_EXCEPTIONS[symbol];
+  const dot = symbol.lastIndexOf(".");
+  // Sans suffixe : place américaine, si le dividende est bien en dollars
+  if (dot < 0) return currency === "USD" && /^[A-Z][A-Z-]*$/.test(symbol) ? "US" : undefined;
+  return COUNTRY_BY_EXCHANGE[symbol.slice(dot + 1)];
 }
 
 /** Pays proposés à la saisie, code ISO. */
