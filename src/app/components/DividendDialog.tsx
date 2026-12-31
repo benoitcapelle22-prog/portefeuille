@@ -7,10 +7,12 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { Portfolio } from "./PortfolioSelector";
 import { Transaction } from "./TransactionForm";
 import { useExchangeRates } from "../hooks/useExchangeRates";
+import { useRateForDate } from "../hooks/useRateForDate";
+import { RateHint } from "./RateHint";
+import { rateToInput, type Currency } from "../utils/fx";
 import { toast } from "sonner";
 import { grossAmount, netDividend } from "../utils/positions";
 
-type Currency = "EUR" | "USD" | "GBP" | "GBX" | "CHF" | "JPY" | "CAD" | "DKK" | "SEK";
 
 export interface DividendDialogProps {
   open: boolean;
@@ -81,6 +83,8 @@ export function DividendDialog({
   );
 
   const rateTouchedRef = useRef(false);
+  // Taux enregistré et son affichage arrondi : rouvrir puis enregistrer ne doit pas le modifier
+  const storedRateRef = useRef<{ text: string; rate: number } | null>(null);
   const { getConversionRate } = useExchangeRates();
 
   const isEditMode = !!initialData?.editId;
@@ -93,6 +97,7 @@ export function DividendDialog({
 
   const portfolioCurrency = (effectivePortfolio?.currency as Currency) || "EUR";
   const isForeignCurrency = currency !== portfolioCurrency;
+  const { suggestion, loading: rateLoading } = useRateForDate(date, currency, portfolioCurrency, getConversionRate, open && isForeignCurrency);
   const portSymbol    = getCurrencySymbol(portfolioCurrency);
   const actionSymbol  = getCurrencySymbol(currency);
 
@@ -104,6 +109,7 @@ export function DividendDialog({
       setCurrency(portfolioCurrency); setConversionRate("1"); setTax("");
       setSelectedPortfolioId(currentPortfolio?.id ?? initialData?.portfolioId);
       rateTouchedRef.current = false;
+      storedRateRef.current = null;
     }
   }, [open]);
 
@@ -129,7 +135,9 @@ export function DividendDialog({
         setCurrency(cur);
         // Convention stockée = convention affichée (1 devise = ? portefeuille) → pas d'inversion
         const storedRate = initialData.conversionRate ?? 1;
-        setConversionRate(storedRate > 0 ? storedRate.toFixed(4) : "1");
+        const text = storedRate > 0 ? rateToInput(storedRate) : "1";
+        setConversionRate(text);
+        storedRateRef.current = { text, rate: storedRate > 0 ? storedRate : 1 };
         rateTouchedRef.current = true;
       }
     }
@@ -148,19 +156,15 @@ export function DividendDialog({
   useEffect(() => {
     if (!isForeignCurrency) { setConversionRate("1"); rateTouchedRef.current = false; return; }
     if (rateTouchedRef.current) return;
-    // Convention affichée : 1 {currency} = ? {portfolioCurrency}
-    // getConversionRate retourne "1 EUR = ? devise"
-    const rateCurrency  = getConversionRate(currency);           // 1 EUR = ? currency
-    const ratePortfolio = getConversionRate(portfolioCurrency);  // 1 EUR = ? portfolioCurrency
-    if (rateCurrency > 0) {
-      setConversionRate((ratePortfolio / rateCurrency).toFixed(4));
-    }
-  }, [currency, portfolioCurrency, isForeignCurrency, getConversionRate]);
+    if (suggestion) setConversionRate(rateToInput(suggestion.rate)); // 1 devise du titre = ? devise du portefeuille
+  }, [currency, portfolioCurrency, isForeignCurrency, suggestion?.rate]);
 
   // ── Calculs ──────────────────────────────────────────────────
   const qty      = parseFloat(quantity)       || 0;
   const div      = parseFloat(divPerShare)    || 0;
-  const convRate = parseFloat(conversionRate) || 1;
+  const convRate = storedRateRef.current?.text === conversionRate && currency === initialData?.currency
+    ? storedRateRef.current.rate
+    : parseFloat(conversionRate) || 1;
   const taxVal   = evalMathExpr(tax);
 
   const grossInCurrency = qty * div;
@@ -310,9 +314,11 @@ export function DividendDialog({
                 <Label htmlFor="div-rate" className="text-xs">
                   Taux de change — 1 {currency} = ? {portfolioCurrency}
                 </Label>
-                <Input id="div-rate" type="number" step="0.0001" placeholder="1.0000" value={conversionRate}
+                <Input id="div-rate" type="number" step="any" min="0" placeholder="1.0000" value={conversionRate}
                   onChange={e => { setConversionRate(e.target.value); rateTouchedRef.current = true; }}
                   className="h-8 text-sm" />
+                <RateHint suggestion={suggestion} loading={rateLoading} date={date} value={conversionRate}
+                  onUse={rate => { setConversionRate(rate); rateTouchedRef.current = false; }} />
               </div>
             )}
           </div>
@@ -327,7 +333,7 @@ export function DividendDialog({
             </p>
             {isForeignCurrency && hasValues && (
               <p className="text-xs text-muted-foreground">
-                {grossInCurrency.toFixed(2)} {actionSymbol} × {convRate.toFixed(4)}
+                {grossInCurrency.toFixed(2)} {actionSymbol} × {rateToInput(convRate)}
               </p>
             )}
             <p className="text-sm text-muted-foreground">
@@ -339,7 +345,7 @@ export function DividendDialog({
             <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
               Annuler
             </Button>
-            <Button type="submit" size="sm">
+            <Button type="submit" size="sm" disabled={rateLoading && !rateTouchedRef.current}>
               {isEditMode ? "Enregistrer" : "Ajouter le mouvement"}
             </Button>
           </div>

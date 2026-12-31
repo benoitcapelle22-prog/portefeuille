@@ -19,11 +19,11 @@ import {
   SelectValue,
 } from "./ui/select";
 import { Upload, Download, AlertCircle } from "lucide-react";
-import { Transaction } from "./TransactionForm";
+import type { ImportedRow } from "../utils/importPlan";
 import { Alert, AlertDescription } from "./ui/alert";
 
 interface ImportTransactionsProps {
-  onImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<{ added: number; skipped: number }>;
+  onImportTransactions: (transactions: ImportedRow[]) => Promise<{ added: number; skipped: number; ratesFilled: number }>;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
@@ -78,7 +78,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
     window.URL.revokeObjectURL(url);
   };
 
-  const buildValidationReport = (txs: Omit<Transaction, "id">[]) => {
+  const buildValidationReport = (txs: ImportedRow[]) => {
     const lines: string[] = [];
     const boughtQtyByCode = new Map<string, number>();
     const add = (s: string) => lines.push(s);
@@ -161,7 +161,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
       if (lowerHeader.includes("date")) autoMapping["date"] = index.toString();
       if (lowerHeader.includes("code") || lowerHeader.includes("ticker") || lowerHeader.includes("symbol"))
         autoMapping["code"] = index.toString();
-      if (lowerHeader.includes("nom") || lowerHeader.includes("name") || lowerHeader.includes("libellé"))
+      if ((lowerHeader.includes("nom") && !lowerHeader.includes("nombre")) || lowerHeader.includes("name") || lowerHeader.includes("libellé"))
         autoMapping["name"] = index.toString();
       if (lowerHeader.includes("secteur") || lowerHeader.includes("sector") || lowerHeader.includes("activité"))
         autoMapping["sector"] = index.toString();
@@ -204,7 +204,7 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
           line.split(/[,;|\t]/).map((cell) => cell.trim())
         );
 
-        const transactions: Omit<Transaction, "id">[] = data
+        const transactions: ImportedRow[] = data
           .map((row) => {
             const getField = (key: string, defaultValue: any = "") => {
               const index = mapping[key];
@@ -234,16 +234,8 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
               unitPrice: parseFloat(getField("unitPrice", "0").replace(",", ".")) || 0,
               fees: parseFloat(getField("fees", "0").replace(",", ".")) || 0,
               tff: parseFloat(getField("tff", "0").replace(",", ".")) || 0,
-              currency: getField("currency", "EUR") as
-                | "EUR"
-                | "USD"
-                | "GBP"
-                | "CHF"
-                | "JPY"
-                | "CAD"
-                | "DKK"
-                | "SEK",
-              conversionRate: parseFloat(getField("conversionRate", "1").replace(",", ".")) || 1,
+              currency: getField("currency", "").trim() || undefined,
+              conversionRate: parseFloat(getField("conversionRate", "").replace(",", ".")) || undefined,
             };
           })
           .filter((t) => t.code && t.date);
@@ -259,11 +251,12 @@ export function ImportTransactions({ onImportTransactions, open: controlledOpen,
         const validationReport = buildValidationReport(sorted);
 
         try {
-          const { added, skipped } = await onImportTransactions(sorted);
+          const { added, skipped, ratesFilled } = await onImportTransactions(sorted);
           // Import réussi : afficher le rapport et rester ouvert
           setReport(
             validationReport +
             "\n\n✅ Import terminé avec succès — " + added + " transaction(s) importée(s)." +
+            (ratesFilled > 0 ? "\n" + ratesFilled + " taux de change absent(s) du fichier, repris de la BCE à la date de l'opération." : "") +
             (skipped > 0 ? "\n" + skipped + " ligne(s) déjà présente(s) dans le portefeuille, ignorée(s)." : "")
           );
           setImportDone(true);

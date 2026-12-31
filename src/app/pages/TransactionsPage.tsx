@@ -16,6 +16,7 @@ export function TransactionsPage() {
     findTransaction,
     currentCash,
     cashAt,
+    getRateAt,
     handlePositionAction,
     handleUpdateCash,
     handleUpdateStopLoss,
@@ -64,6 +65,7 @@ export function TransactionsPage() {
           transactions={currentData.transactions}
           cash={currentCash}
           cashAt={cashAt}
+          getRateAt={getRateAt}
           onUpdateCash={handleUpdateCash}
           portfolioCategory={hasAnyTradingPortfolio ? "Trading" : currentPortfolio?.category}
           onUpdateStopLoss={handleUpdateStopLoss}

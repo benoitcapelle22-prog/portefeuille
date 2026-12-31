@@ -38,6 +38,8 @@ import {
 import { Transaction } from "./TransactionForm";
 import { ClosedPosition } from "./ClosedPositions";
 import { useExchangeRates } from "../hooks/useExchangeRates";
+import { FxGain } from "./FxGain";
+import { convertCurrency } from "../utils/positions";
 import {
   Dialog,
   DialogContent,
@@ -71,6 +73,10 @@ export interface Position {
   portfolioCode?: string;
   portfolioId?: string;
   sector?: string;
+  /** Taux d'achat moyen : 1 devise du titre = ? devise du portefeuille ; calculé, jamais enregistré. */
+  purchaseRate?: number;
+  /** Part de la plus-value latente due au change ; calculée, jamais enregistrée. */
+  fxGain?: number;
 }
 
 // Alias pour compatibilité Dashboard (gainLoss / gainLossPercent)
@@ -109,7 +115,9 @@ interface CurrentPositionsProps {
   // ← NOUVEAU : callback pour remonter le total portefeuille valorisé au contexte
   onTotalPortfolioChange?: (total: number) => void;
   onNewTransaction?: () => void;
-  quotesBySymbol?: Record<string, { price: number | null }>;
+  quotesBySymbol?: Record<string, { price: number | null; currency?: string | null }>;
+  /** Taux « 1 EUR = ? devise » à une date passée ; à défaut, les taux du jour. */
+  getRateAt?: (date: string) => (currency: string) => number;
   maxRiskPercent?: number;
   closedPositions?: ClosedPosition[];
 }
@@ -167,6 +175,7 @@ export function CurrentPositions({
   onTotalPortfolioChange,
   onNewTransaction,
   quotesBySymbol: quotesBySymbolProp,
+  getRateAt,
   maxRiskPercent,
   closedPositions,
 }: CurrentPositionsProps) {
@@ -286,8 +295,12 @@ export function CurrentPositions({
   const recomputedPositions: Position[] = useMemo(() => {
     if (!validDate || !transactions || transactions.length === 0) return positionsWithPrices;
     const today = new Date().toISOString().split("T")[0];
-    return valuePositionsAt(transactions, positionsWithPrices, validDate, today, { ...historicalPrices, ...postFetchPrices }, valuation);
-  }, [validDate, transactions, positionsWithPrices, postFetchPrices, historicalPrices, valuation]);
+    return valuePositionsAt(transactions, positionsWithPrices, validDate, today, { ...historicalPrices, ...postFetchPrices }, {
+      portfolioCurrency,
+      getRate: getRateAt?.(validDate) ?? getConversionRate,
+      quoteCurrency: code => quotesBySymbol[code]?.currency,
+    });
+  }, [validDate, transactions, positionsWithPrices, postFetchPrices, historicalPrices, portfolioCurrency, getRateAt, getConversionRate, quotesBySymbol]);
 
   // Recalcul des liquidités à la date du filtre (replay de toutes les transactions)
   const historicalCash = useMemo(() => {
@@ -366,12 +379,13 @@ export function CurrentPositions({
     latentGainLossPercent: totalLatentGainLossPercent,
     total: totalPortfolio,
   } = portfolioTotals(filteredPositions, displayCash);
+  const totalFxGain = filteredPositions.reduce((sum, p) => sum + (p.fxGain ?? 0), 0);
   const totalRealized = filteredPositions.reduce((sum, pos) => {
     const data = realizedDataByCode[realizedKey(pos)];
     return sum + (data ? data.gainLoss + data.dividends : 0);
   }, 0);
   // Pour convertir portfolio_currency → EUR : diviser par le taux (1 EUR = ? devise)
-  const portfolioRate = getConversionRate(portfolioCurrency);
+  const portfolioRate = ((validDate && getRateAt?.(validDate)) || getConversionRate)(portfolioCurrency);
   const totalPortfolioInEUR = portfolioCurrency !== "EUR"
     ? totalPortfolio / portfolioRate
     : totalPortfolio;
@@ -523,7 +537,7 @@ export function CurrentPositions({
                   )}
                   {portfolioCategory === "Trading" && (
                     <>
-                      <Th col="stopLoss" className="text-right w-32">Stop Loss</Th>
+                      <Th col="stopLoss" className="text-right w-32">Stop Loss ({portfolioCurrency})</Th>
                       <Th col="risk" className="text-right">Risque</Th>
                     </>
                   )}
@@ -637,6 +651,7 @@ export function CurrentPositions({
                           {formatCurrency(position.latentGainLoss, portfolioCurrency)}
                         </div>
                         <div className="text-xs text-muted-foreground">{formatPercent(latentPct)}</div>
+                        <FxGain value={position.fxGain} total={position.latentGainLoss} currency={portfolioCurrency} />
                       </TableCell>
 
                       {/* Gains réalisés (PV/MV + dividendes) depuis l'origine */}
@@ -684,6 +699,11 @@ export function CurrentPositions({
                               value={position.stopLoss}
                               onChange={(value) => onUpdateStopLoss?.(position.code, value)}
                             />
+                            {isForeign && position.stopLoss !== undefined && (
+                              <div className="text-[10px] text-muted-foreground tabular-nums" title="Ton stop au taux du jour, à comparer au cours du titre">
+                                ≈ {formatCurrencyUtil(convertCurrency(position.stopLoss, portfolioCurrency, positionCurrency, getConversionRate), positionCurrency, 2)}
+                              </div>
+                            )}
                           </TableCell>
                           <TableCell className="text-right whitespace-nowrap">
                             <div className={(risk ?? 0) >= 0 ? "text-positive" : "text-negative"}>
@@ -739,6 +759,7 @@ export function CurrentPositions({
                       {formatCurrency(totalLatentGainLoss, portfolioCurrency)}
                     </div>
                     <div className="text-xs text-muted-foreground">{formatPercent(totalLatentGainLossPercent)}</div>
+                    <FxGain value={totalFxGain} total={totalLatentGainLoss} currency={portfolioCurrency} />
                   </TableCell>
                   {hasRealizedCol && (
                     <TableCell className="text-right whitespace-nowrap">

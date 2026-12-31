@@ -38,7 +38,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       );
 
     res.setHeader("Cache-Control", "s-maxage=3600");
-    return res.status(200).json({ prices });
+    return res.status(200).json({ prices, currency: result.meta?.currency ?? null });
   } catch (e: any) {
     console.error(`history error for ${symbol}:`, e?.message);
     return res.status(200).json({ prices: [] });

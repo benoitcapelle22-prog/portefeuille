@@ -6,6 +6,7 @@ import { Input } from "./ui/input";
 import { Transaction } from "./TransactionForm";
 import { Search, X, Eye, EyeOff, ChevronUp, ChevronDown, ChevronsUpDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { netDividend, normalizeCode } from "../utils/positions";
+import { FxGain } from "./FxGain";
 import { formatCurrency as formatCurrencyUtil, formatDate as formatDateUtil, formatSignedPercent } from "../utils/format";
 
 export interface ClosedPosition {
@@ -23,6 +24,8 @@ export interface ClosedPosition {
   dividends?: number;
   portfolioCode?: string;
   sector?: string;
+  /** Part de la plus-value due au change ; calculée, jamais enregistrée. */
+  fxGain?: number;
 }
 
 type SortKeyOp = "saleDate" | "code" | "name" | "sector" | "quantity" | "totalPurchase" | "totalSale" | "gainLoss" | "gainLossPercent";
@@ -126,7 +129,10 @@ function ByOperationView({ closedPositions, portfolioCurrency, showSector }: { c
                 <TableCell className="text-right">{p.quantity}</TableCell>
                 <TableCell className="text-right">{formatCurrency(p.totalPurchase)}</TableCell>
                 <TableCell className="text-right">{formatCurrency(p.totalSale)}</TableCell>
-                <TableCell className={`text-right ${p.gainLoss >= 0 ? 'text-positive' : 'text-negative'}`}>{formatCurrency(p.gainLoss)}</TableCell>
+                <TableCell className={`text-right ${p.gainLoss >= 0 ? 'text-positive' : 'text-negative'}`}>
+                  {formatCurrency(p.gainLoss)}
+                  <FxGain value={p.fxGain} total={p.gainLoss} currency={portfolioCurrency} />
+                </TableCell>
                 <TableCell className={`text-right ${p.gainLossPercent >= 0 ? 'text-positive' : 'text-negative'}`}>{formatPercent(p.gainLossPercent)}</TableCell>
               </TableRow>
             ))}
