@@ -2,15 +2,18 @@ type VercelRequest = { query: Record<string, string | string[] | undefined>; hea
 type VercelResponse = { status(c: number): VercelResponse; json(b: unknown): void; setHeader(k: string, v: string): void };
 
 const SUPABASE_URL = process.env.VITE_SUPABASE_URL!;
-const SUPABASE_KEY = process.env.VITE_SUPABASE_PUBLISHABLE_KEY!;
+// Clé secrète, réservée au serveur : elle contourne la RLS. Ne jamais la préfixer par VITE_.
+const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY;
 const CRON_SECRET = process.env.CRON_SECRET;
 
 async function supabaseFetch(path: string, options: RequestInit = {}) {
+  if (!SUPABASE_KEY) throw new Error("Missing SUPABASE_SECRET_KEY env var");
   const res = await fetch(`${SUPABASE_URL}/rest/v1${path}`, {
     ...options,
     headers: {
       apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
+      // Les clés sb_secret_ ne sont pas des JWT : elles passent uniquement par apikey.
+      ...(SUPABASE_KEY.startsWith("sb_") ? {} : { Authorization: `Bearer ${SUPABASE_KEY}` }),
       "Content-Type": "application/json",
       Prefer: "return=minimal",
       ...(options.headers ?? {}),
@@ -52,8 +55,8 @@ async function savePrices(rows: { symbol: string; close: number; date: string; p
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // Sécurité : vérifie le secret si défini
-  if (CRON_SECRET && req.headers["authorization"] !== `Bearer ${CRON_SECRET}`) {
+  // Sécurité : sans secret configuré, l'accès est refusé
+  if (!CRON_SECRET || req.headers["authorization"] !== `Bearer ${CRON_SECRET}`) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 

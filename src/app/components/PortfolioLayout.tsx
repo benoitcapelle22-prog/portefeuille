@@ -7,7 +7,7 @@ import { ClosedPosition } from "./ClosedPositions";
 import { TransactionDialog } from "./TransactionDialog";
 import { DividendDialog } from "./DividendDialog";
 import { ImportTransactions } from "./ImportTransactions";
-import { TrendingUp, LayoutDashboard, Receipt, Calculator, Download, Upload, HardDrive, PauseCircle, RotateCcw, MoreVertical, RefreshCw, Globe, History, ClipboardList } from "lucide-react";
+import { TrendingUp, LayoutDashboard, Receipt, Calculator, Download, Upload, HardDrive, PauseCircle, RotateCcw, MoreVertical, RefreshCw, Globe, History, ClipboardList, LogOut } from "lucide-react";
 import { NotificationCenter } from "./NotificationCenter";
 import { toast } from "sonner";
 import { confirmDialog } from "./ConfirmDialogHost";
@@ -1135,7 +1135,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
           <div className="flex items-center gap-3">
             <TrendingUp className="size-6 sm:size-8 text-primary shrink-0" />
             <h1 className="text-lg sm:text-2xl md:text-3xl leading-tight">Suivi de Portefeuille Boursier</h1>
-            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.26</span>
+            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.27</span>
           </div>
 
           <PortfolioSelector
@@ -1224,6 +1224,8 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
                   <DropdownMenuItem onClick={() => setImportTxOpen(true)} className="gap-2"><Upload className="h-4 w-4" />Importer des transactions</DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onClick={handleResetDatabase} className="gap-2 text-destructive focus:text-destructive"><RotateCcw className="h-4 w-4" />Réinitialiser…</DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => supabase.auth.signOut({ scope: "local" })} className="gap-2"><LogOut className="h-4 w-4" />Se déconnecter</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
 
