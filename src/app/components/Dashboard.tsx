@@ -29,8 +29,10 @@ interface DashboardProps {
   cash?: number;
   /** Liquidités à une date passée, dans la devise affichée. */
   cashAt: (date: string) => number;
-  /** « 1 EUR = ? devise », au taux du jour. */
-  getConversionRate: (currency: string) => number;
+  /** « 1 EUR = ? devise » à une date passée ; taux du jour à partir d'aujourd'hui. */
+  getRateAt: (date: string) => (currency: string) => number;
+  /** Devise des cours en ligne, par code de titre. */
+  quoteCurrency?: (code: string) => string | null | undefined;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -48,6 +50,12 @@ function getMonth(dateStr: string): number {
     return parseInt(dateStr.split("/")[1]) - 1;
   }
   return new Date(dateStr).getMonth();
+}
+
+/** Dernier jour du mois d'une date YYYY-MM-DD. */
+function lastDayOfMonth(date: string): string {
+  const [year, month] = date.split("-").map(Number);
+  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
 }
 
 function deltaColor(val: number, higherIsBetter = true) {
@@ -114,7 +122,8 @@ export function Dashboard({
   portfolioCurrency = "EUR",
   cash = 0,
   cashAt,
-  getConversionRate,
+  getRateAt,
+  quoteCurrency,
 }: DashboardProps) {
   const [activeTab, setActiveTab] = useState<Tab>("valorisation");
   const [startDate, setStartDate] = useState("");
@@ -122,6 +131,8 @@ export function Dashboard({
   const [yearFilter, setYearFilter] = useState("all");
   /** Cours mensuels : date → code → cours, en devise du titre. */
   const [monthlyPrices, setMonthlyPrices] = useState<Record<string, Record<string, number>>>({});
+  /** Devise des cours mensuels, y compris pour les titres vendus. */
+  const [historyCurrencies, setHistoryCurrencies] = useState<Record<string, string>>({});
   const [historicalPrices, setHistoricalPrices] = useState<Record<string, number>>({});
 
   useEffect(() => {
@@ -140,6 +151,7 @@ export function Dashboard({
     (async () => {
       try {
         const byDate: Record<string, Record<string, number>> = {};
+        const currencies: Record<string, string> = {};
         const BATCH = 5;
         for (let i = 0; i < symbols.length; i += BATCH) {
           if (cancelled) return;
@@ -156,6 +168,7 @@ export function Dashboard({
               if (import.meta.env.DEV) {
                 const result = data?.chart?.result?.[0];
                 if (!result) return;
+                if (result.meta?.currency) currencies[symbol] = result.meta.currency;
                 const ts: number[] = result.timestamp ?? [];
                 const cl: (number | null)[] = result.indicators?.quote?.[0]?.close ?? [];
                 prices = ts
@@ -163,6 +176,7 @@ export function Dashboard({
                   .filter(p => p.close !== null && p.close !== undefined && Number.isFinite(p.close));
               } else {
                 prices = data.prices ?? [];
+                if (data.currency) currencies[symbol] = data.currency;
               }
 
               for (const { date, close } of prices) {
@@ -172,7 +186,7 @@ export function Dashboard({
           }));
         }
 
-        if (!cancelled) setMonthlyPrices(byDate);
+        if (!cancelled) { setHistoryCurrencies(currencies); setMonthlyPrices(byDate); }
       } catch (e) {
         console.warn("[portfolioChart] error:", e);
       }
@@ -216,9 +230,13 @@ export function Dashboard({
   }, [closedPositions]);
 
   // ── Calculs valorisation ──────────────────────────────────────────────────
-  const valuation = useMemo(
-    () => ({ portfolioCurrency, getRate: getConversionRate }),
-    [portfolioCurrency, getConversionRate]
+  const valuationAt = useMemo(
+    () => (date: string) => ({
+      portfolioCurrency,
+      getRate: getRateAt(date),
+      quoteCurrency: (code: string) => quoteCurrency?.(code) ?? historyCurrencies[code],
+    }),
+    [portfolioCurrency, getRateAt, quoteCurrency, historyCurrencies]
   );
   const today = new Date().toISOString().split("T")[0];
   const cutoff = endDate || (yearFilter !== "all" ? `${yearFilter}-12-31` : null);
@@ -226,8 +244,8 @@ export function Dashboard({
 
   // Positions et liquidités à la date de fin du filtre, sinon celles du jour
   const displayPositions = useMemo(
-    () => cutoff ? valuePositionsAt(transactions, positions, cutoff, today, historicalPrices, valuation) : positions,
-    [transactions, positions, cutoff, today, historicalPrices, valuation]
+    () => cutoff ? valuePositionsAt(transactions, positions, cutoff, today, historicalPrices, valuationAt(cutoff)) : positions,
+    [transactions, positions, cutoff, today, historicalPrices, valuationAt]
   );
   const displayCash = cutoff ? cashAt(cutoff) : cash;
   const totals = portfolioTotals(displayPositions, displayCash);
@@ -269,14 +287,14 @@ export function Dashboard({
     for (const date of Object.keys(monthlyPrices).sort()) {
       if (date < firstDate || date.substring(0, 7) >= today.substring(0, 7)) continue;
       const endOfMonth = `${date.substring(0, 7)}-31`; // borne de comparaison, pas une date réelle
-      const held = valuePositionsAt(transactions, positions, endOfMonth, today, monthlyPrices[date], valuation);
+      const held = valuePositionsAt(transactions, positions, endOfMonth, today, monthlyPrices[date], valuationAt(lastDayOfMonth(date)));
       if (!held.some(p => monthlyPrices[date][normalizeCode(p.code)] !== undefined)) continue;
       const { marketValue: value, invested } = portfolioTotals(held, 0);
       const month = formatMonthYear(date);
       byMonth.set(month, { month, valuation: value, invested });
     }
     return [...byMonth.values()];
-  }, [monthlyPrices, transactions, positions, today, valuation]);
+  }, [monthlyPrices, transactions, positions, today, valuationAt]);
 
   const realizedGainLoss          = filteredClosedPositions.reduce((sum, p) => sum + (p.gainLoss || 0), 0);
   const totalDividends            = filteredTransactions

@@ -13,6 +13,7 @@
 import type { Transaction } from "../components/TransactionForm";
 import type { Position } from "../components/CurrentPositions";
 import type { ClosedPosition } from "../components/ClosedPositions";
+import { normalizeCurrency, pairRate } from "./fx";
 
 /** Tolérance sur les quantités : 0,1 + 0,2 - 0,3 doit solder une position fractionnée. */
 export const QUANTITY_TOLERANCE = 1e-6;
@@ -122,6 +123,8 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
   const ignoredSales: IgnoredSale[] = [];
   const firstPurchaseDate = new Map<string, string>();
   const dividends = new Map<string, Transaction[]>();
+  // Coût hors frais, en devise du titre et converti : leur rapport est le taux d'achat moyen
+  const grossCosts = new Map<string, { native: number; converted: number; currency: string }>();
 
   const sorted = transactions
     .filter(t => !upTo || toIsoDate(t.date) <= upTo)
@@ -156,6 +159,17 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
           currency: t.currency,
           sector: t.sector,
         });
+        grossCosts.set(code, { native: 0, converted: 0, currency: t.currency });
+      }
+      const gross = grossCosts.get(code);
+      if (gross && gross.currency === t.currency) {
+        gross.native += t.quantity * t.unitPrice;
+        gross.converted += grossAmount(t);
+        open.get(code)!.purchaseRate = gross.native > 0 ? gross.converted / gross.native : undefined;
+      } else {
+        // Achats dans plusieurs devises : pas de taux moyen qui ait un sens
+        grossCosts.delete(code);
+        open.get(code)!.purchaseRate = undefined;
       }
     } else if (t.type === "vente") {
       if (!position || position.quantity + QUANTITY_TOLERANCE < t.quantity) {
@@ -185,7 +199,18 @@ export function replayTransactions(transactions: readonly Transaction[], upTo?: 
           .filter(d => toIsoDate(d.date) >= from && toIsoDate(d.date) <= to)
           .reduce((sum, d) => sum + netDividend(d), 0),
         sector: position.sector,
+        fxGain: position.purchaseRate !== undefined && t.currency === position.currency
+          ? t.quantity * t.unitPrice * ((t.conversionRate || 1) - position.purchaseRate)
+          : undefined,
       });
+
+      // Une vente ne change pas le taux d'achat moyen des titres restants
+      const gross = grossCosts.get(code);
+      if (gross) {
+        const kept = 1 - t.quantity / position.quantity;
+        gross.native *= kept;
+        gross.converted *= kept;
+      }
 
       position.quantity -= t.quantity;
       position.totalCost -= totalPurchase;
@@ -305,6 +330,16 @@ interface ValuationContext {
   portfolioCurrency: string;
   /** « 1 EUR = ? devise », au taux du jour. */
   getRate: (currency: string) => number;
+  /** Devise du cours en ligne d'un titre, si elle est connue (« GBp » à Londres). */
+  quoteCurrency?: (code: string) => string | null | undefined;
+}
+
+/** Cours en ligne ramené dans la devise du titre : 500 pence pour un titre suivi en livres donnent 5. */
+function quoteInPositionCurrency(p: Position, price: number, quoted: string | null | undefined, ctx: ValuationContext): number {
+  const from = normalizeCurrency(quoted);
+  const to = normalizeCurrency(p.currency || ctx.portfolioCurrency);
+  if (!from || !to || from === to) return price;
+  return Number((price * pairRate(from, to, ctx.getRate)).toFixed(6));
 }
 
 /**
@@ -314,9 +349,10 @@ interface ValuationContext {
  */
 export function valuePosition(p: Position, price: number | null | undefined, ctx: ValuationContext): Position {
   if (price === undefined || price === null || !Number.isFinite(price)) {
-    return { ...p, currentPrice: undefined, totalValue: undefined, latentGainLoss: undefined, latentGainLossPercent: undefined };
+    return { ...p, currentPrice: undefined, totalValue: undefined, latentGainLoss: undefined, latentGainLossPercent: undefined, fxGain: undefined };
   }
-  const totalValue = convertCurrency(p.quantity * price, p.currency || ctx.portfolioCurrency, ctx.portfolioCurrency, ctx.getRate);
+  const currency = p.currency || ctx.portfolioCurrency;
+  const totalValue = convertCurrency(p.quantity * price, currency, ctx.portfolioCurrency, ctx.getRate);
   const latentGainLoss = totalValue - p.totalCost;
   return {
     ...p,
@@ -324,24 +360,30 @@ export function valuePosition(p: Position, price: number | null | undefined, ctx
     totalValue,
     latentGainLoss,
     latentGainLossPercent: p.totalCost > 0 ? (latentGainLoss / p.totalCost) * 100 : 0,
+    fxGain: p.purchaseRate !== undefined && currency !== ctx.portfolioCurrency
+      ? totalValue - p.quantity * price * p.purchaseRate
+      : undefined,
   };
 }
 
 /** Positions au cours du jour : le cours saisi à la main prime sur le cours en ligne. */
 export function valueCurrentPositions(
   positions: readonly Position[],
-  quotes: Record<string, { price: number | null } | undefined>,
+  quotes: Record<string, { price: number | null; currency?: string | null } | undefined>,
   ctx: ValuationContext
 ): Position[] {
-  return positions.map(p =>
-    valuePosition(p, p.manualCurrentPrice ?? quotes[normalizeCode(p.code)]?.price ?? p.currentPrice, ctx)
-  );
+  return positions.map(p => {
+    const quote = quotes[normalizeCode(p.code)];
+    const online = quote?.price != null ? quoteInPositionCurrency(p, quote.price, quote.currency, ctx) : undefined;
+    return valuePosition(p, p.manualCurrentPrice ?? online ?? p.currentPrice, ctx);
+  });
 }
 
 /**
  * Positions détenues à une date, valorisées au cours de cette date.
  * À une date passée, à défaut de cours enregistré, on prend le cours saisi à la main,
  * jamais le cours en ligne du jour. À partir d'aujourd'hui, le cours du jour s'applique.
+ * @param ctx son `getRate` doit donner les taux de cette même date
  * @param current positions du jour déjà valorisées par `valueCurrentPositions`
  */
 export function valuePositionsAt(
@@ -355,11 +397,14 @@ export function valuePositionsAt(
   return replayByPortfolio(transactions, date).positions.map(p => {
     const code = normalizeCode(p.code);
     const existing = current.find(c => normalizeCode(c.code) === code && c.portfolioId === p.portfolioId);
-    const historical = historicalPrices[code];
+    const recorded = historicalPrices[code];
+    const historical = recorded === undefined
+      ? undefined
+      : quoteInPositionCurrency(p, recorded, ctx.quoteCurrency?.(code), ctx);
     const price = date >= today
       ? existing?.currentPrice ?? historical
       : historical ?? existing?.manualCurrentPrice;
-    const held = existing ? { ...existing, quantity: p.quantity, totalCost: p.totalCost, pru: p.pru } : p;
+    const held = existing ? { ...existing, quantity: p.quantity, totalCost: p.totalCost, pru: p.pru, purchaseRate: p.purchaseRate } : p;
     return valuePosition(held, price, ctx);
   });
 }
@@ -390,6 +435,29 @@ export function portfolioTotals(positions: readonly Position[], cash: number): P
   };
 }
 
+// Les positions en base ne gardent pas les taux : on les retrouve en rejouant les transactions.
+
+const saleKey = (p: ClosedPosition) => `${normalizeCode(p.code)}|${toIsoDate(p.saleDate)}|${p.quantity}`;
+
+/** Associe chaque clôture à celle du rejeu. File par clé : deux ventes du même titre le même jour restent distinctes. */
+function saleMatcher(replayed: readonly ClosedPosition[]): (p: ClosedPosition) => ClosedPosition | undefined {
+  const sales = new Map<string, ClosedPosition[]>();
+  for (const p of replayed) sales.set(saleKey(p), [...(sales.get(saleKey(p)) ?? []), p]);
+  return p => sales.get(saleKey(p))?.shift();
+}
+
+/** Ajoute aux données d'UN portefeuille le taux d'achat moyen et la part du change dans les gains réalisés. */
+export function withFxDetails<T extends { transactions: Transaction[]; positions: Position[]; closedPositions: ClosedPosition[] }>(data: T): T {
+  const replay = replayTransactions(data.transactions);
+  const rates = new Map(replay.positions.map(p => [normalizeCode(p.code), p.purchaseRate]));
+  const matchSale = saleMatcher(replay.closedPositions);
+  return {
+    ...data,
+    positions: data.positions.map(p => ({ ...p, purchaseRate: rates.get(normalizeCode(p.code)) })),
+    closedPositions: data.closedPositions.map(p => ({ ...p, fxGain: matchSale(p)?.fxGain })),
+  };
+}
+
 /** Exprime en EUR une transaction d'un portefeuille en devise, au taux donné. */
 export function transactionToEur<T extends Transaction>(t: T, toEur: number): T {
   if (t.type === "depot" || t.type === "retrait" || t.type === "frais" || t.type === "interets") {
@@ -417,25 +485,22 @@ export function portfolioToEur(
   const transactions = data.transactions.map(t => transactionToEur(t, t.portfolioToEurRate ?? 1 / rate));
   const replay = replayTransactions(transactions);
 
-  const costs = new Map(replay.positions.map(p => [normalizeCode(p.code), p.totalCost]));
+  const replayed = new Map(replay.positions.map(p => [normalizeCode(p.code), p]));
   const positions = data.positions.map(p => {
-    const totalCost = costs.get(normalizeCode(p.code)) ?? p.totalCost / rate;
+    const converted = replayed.get(normalizeCode(p.code));
+    const totalCost = converted?.totalCost ?? p.totalCost / rate;
     return {
       ...p,
       totalCost,
+      purchaseRate: converted?.purchaseRate,
       pru: p.quantity > 0 ? totalCost / p.quantity : p.pru / rate,
       ...(p.stopLoss !== undefined ? { stopLoss: p.stopLoss / rate } : {}),
     };
   });
 
-  // File par clé : deux ventes du même titre le même jour restent distinctes.
-  const saleKey = (p: ClosedPosition) => `${normalizeCode(p.code)}|${toIsoDate(p.saleDate)}|${p.quantity}`;
-  const sales = new Map<string, ClosedPosition[]>();
-  for (const p of replay.closedPositions) {
-    sales.set(saleKey(p), [...(sales.get(saleKey(p)) ?? []), p]);
-  }
+  const matchSale = saleMatcher(replay.closedPositions);
   const closedPositions = data.closedPositions.map(p => {
-    const converted = sales.get(saleKey(p))?.shift();
+    const converted = matchSale(p);
     if (converted) return { ...converted, name: p.name, sector: p.sector };
     return {
       ...p,
@@ -445,6 +510,7 @@ export function portfolioToEur(
       totalSale: p.totalSale / rate,
       gainLoss: p.gainLoss / rate,
       dividends: (p.dividends || 0) / rate,
+      fxGain: undefined,
     };
   });
 

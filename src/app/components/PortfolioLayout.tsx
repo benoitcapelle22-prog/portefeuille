@@ -48,7 +48,10 @@ import {
 } from "../db";
 import { supabase } from "../supabase";
 import { useExchangeRates } from "../hooks/useExchangeRates";
+import { useFxHistory } from "../hooks/useFxHistory";
 import { useQuotes } from "../hooks/useQuotes";
+import { fetchRateOn, loadRates } from "../../services/fxHistory";
+import { rateOn } from "../utils/fx";
 import { backfillHistoricalPrices } from "../../services/pricesHistory";
 import {
   buildPortfolioState,
@@ -56,7 +59,9 @@ import {
   computeCash,
   normalizeCode,
   portfolioToEur,
+  toIsoDate,
   totalCash,
+  withFxDetails,
   type PortfolioState,
 } from "../utils/positions";
 import {
@@ -75,6 +80,9 @@ import {
 } from "../utils/backup";
 import {
   buildImportPlan,
+  completeImportedRows,
+  datesNeedingRates,
+  type ImportedRow,
   describeOversizedSale,
   findNewOversizedSales,
 } from "../utils/importPlan";
@@ -94,12 +102,14 @@ export interface PortfolioContextType {
   currentCash: number;
   /** Mêmes liquidités, arrêtées à une date incluse. */
   cashAt: (date: string) => number;
+  /** Taux « 1 EUR = ? devise » à une date ; taux du jour à partir d'aujourd'hui. */
+  getRateAt: (date: string) => (currency: string) => number;
   handleCreatePortfolio: (portfolio: Omit<Portfolio, "id">) => Promise<void>;
   handleUpdatePortfolio: (id: string, portfolio: Omit<Portfolio, "id">) => Promise<void>;
   handleDeletePortfolio: (id: string) => Promise<void>;
   setCurrentPortfolioId: (id: string) => Promise<void>;
   handleAddTransaction: (transaction: Omit<Transaction, "id">, portfolioId?: string) => Promise<void>;
-  handleImportTransactions: (transactions: Omit<Transaction, "id">[]) => Promise<{ added: number; skipped: number }>;
+  handleImportTransactions: (transactions: ImportedRow[]) => Promise<{ added: number; skipped: number; ratesFilled: number }>;
   handleDeleteTransaction: (id: string) => Promise<void>;
   handleEditTransaction: (updated: Transaction) => Promise<void>;
   findTransaction: (id: string) => Transaction | undefined;
@@ -176,7 +186,7 @@ export function PortfolioLayout() {
         const closedPositions: ClosedPosition[] = allClosedPositions
           .filter(cp => cp.portfolioId === pid)
           .map(({ portfolioId, id, ...cp }) => cp as ClosedPosition);
-        data[pid] = { transactions, positions, closedPositions };
+        data[pid] = withFxDetails({ transactions, positions, closedPositions });
       }
       setPortfolioData(data);
     } catch (err) {
@@ -439,16 +449,24 @@ export function PortfolioLayout() {
     return portfolioData[currentPortfolioId] ?? { transactions: [], positions: [], closedPositions: [] };
   }, [currentPortfolioId, portfolioData, portfolios, getConversionRate]);
 
+  // Première opération, seulement si une devise étrangère est en jeu : sinon aucun taux passé n'est utile
+  const fxFrom = useMemo(() => {
+    const all = Object.values(portfolioData).flatMap(d => d.transactions);
+    if (!all.some(t => t.currency && t.currency !== "EUR") && !portfolios.some(p => p.currency && p.currency !== "EUR")) return null;
+    return all.map(t => toIsoDate(t.date)).filter(Boolean).sort()[0] ?? null;
+  }, [portfolioData, portfolios]);
+  const { getRateAt, incomplete: fxHistoryIncomplete } = useFxHistory(fxFrom, getConversionRate);
+
   const { currentCash, cashAt } = useMemo(() => {
     const shown = currentPortfolioId === "ALL" ? portfolios : portfolios.filter(p => p.id === currentPortfolioId);
     const currency = currentPortfolioId === "ALL" ? "EUR" : shown[0]?.currency || "EUR";
-    const sum = (cashOf: (p: Portfolio) => number) =>
-      totalCash(shown.map(p => ({ currency: p.currency, cash: cashOf(p) })), currency, getConversionRate);
+    const sum = (cashOf: (p: Portfolio) => number, getRate = getConversionRate) =>
+      totalCash(shown.map(p => ({ currency: p.currency, cash: cashOf(p) })), currency, getRate);
     return {
       currentCash: sum(p => p.cash || 0),
-      cashAt: (date: string) => sum(p => computeCash(portfolioData[p.id]?.transactions ?? [], date)),
+      cashAt: (date: string) => sum(p => computeCash(portfolioData[p.id]?.transactions ?? [], date), getRateAt(date)),
     };
-  }, [currentPortfolioId, portfolioData, portfolios, getConversionRate]);
+  }, [currentPortfolioId, portfolioData, portfolios, getConversionRate, getRateAt]);
 
   const quoteSymbols = useMemo(
     () => Array.from(new Set(currentData.positions.map(p => (p.code || '').trim().toUpperCase()).filter(Boolean))),
@@ -461,6 +479,15 @@ export function PortfolioLayout() {
   // ============================================================
   // TRANSACTIONS
   // ============================================================
+
+  /** 1 devise du portefeuille = ? EUR à la date d'une opération ; undefined si le taux passé est introuvable. */
+  const eurRateOn = async (date: string, currency: string): Promise<number | undefined> => {
+    if (currency === "EUR") return 1;
+    const iso = toIsoDate(date);
+    const today = new Date().toISOString().split("T")[0];
+    const perEur = iso >= today ? getConversionRate(currency) : await fetchRateOn(iso, currency);
+    return perEur ? 1 / perEur : undefined;
+  };
 
   const updateSwingPlanOnSale = async (code: string, salePriceConverted: number) => {
     try {
@@ -481,7 +508,7 @@ export function PortfolioLayout() {
 
     const targetPortfolio = portfolios.find(p => p.id === targetId);
     const portCurrency = targetPortfolio?.currency || "EUR";
-    const eurRate: number = portCurrency === "EUR" ? 1 : 1 / getConversionRate(portCurrency);
+    const eurRate = await eurRateOn(transaction.date, portCurrency);
     const newTx: DBTransaction = {
       ...transaction,
       id: crypto.randomUUID(),
@@ -618,11 +645,16 @@ export function PortfolioLayout() {
     }
   };
 
-  const handleImportTransactions = async (transactions: Omit<Transaction, "id">[]): Promise<{ added: number; skipped: number }> => {
+  const handleImportTransactions = async (rows: ImportedRow[]): Promise<{ added: number; skipped: number; ratesFilled: number }> => {
     const portfolioId = currentPortfolioId;
     if (!portfolioId || portfolioId === "ALL") {
       throw new Error("Veuillez sélectionner un portefeuille spécifique avant d'importer.");
     }
+
+    // Les taux absents du fichier sont ceux de la date de chaque opération
+    const portfolioCurrency = portfolios.find(p => p.id === portfolioId)?.currency || "EUR";
+    const { table } = await loadRates(datesNeedingRates(rows, portfolioCurrency));
+    const { transactions, ratesFilled } = completeImportedRows(rows, portfolioCurrency, table);
 
     const [existingTxs, positions, closedPositions] = await Promise.all([
       getTransactions(portfolioId),
@@ -649,7 +681,7 @@ export function PortfolioLayout() {
     } finally {
       await refreshData();
     }
-    return { added: plan.toAdd.length, skipped: plan.skipped };
+    return { added: plan.toAdd.length, skipped: plan.skipped, ratesFilled };
   };
 
   // ============================================================
@@ -714,12 +746,12 @@ export function PortfolioLayout() {
       tax: updated.type === "dividende" ? (updated.tax ?? null) : null,
       sector: updated.sector ?? null,
     };
-    if (portfolioChanged) {
-      patch.portfolio_id = effectivePortfolioId;
-      // Le taux vers l'EUR dépend de la devise du portefeuille : à défaut, « Backfill taux EUR » le retrouvera.
-      const currencyOf = (id: string) => portfolios.find(p => p.id === id)?.currency || "EUR";
-      const target = currencyOf(effectivePortfolioId);
-      if (target !== currencyOf(originalPortfolioId)) patch.portfolio_to_eur_rate = target === "EUR" ? 1 : null;
+    if (portfolioChanged) patch.portfolio_id = effectivePortfolioId;
+    // Le taux vers l'EUR dépend de la date et de la devise du portefeuille
+    const currencyOf = (id: string) => portfolios.find(p => p.id === id)?.currency || "EUR";
+    const target = currencyOf(effectivePortfolioId);
+    if (!original || original.date !== updated.date || (portfolioChanged && target !== currencyOf(originalPortfolioId))) {
+      patch.portfolio_to_eur_rate = (await eurRateOn(updated.date, target)) ?? null;
     }
 
     const { error } = await supabase.from("transactions").update(patch).eq("id", updated.id);
@@ -782,7 +814,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
   const handleUpdateCash = async (amount: number, type: "deposit" | "withdrawal" | "fees" | "interests", date: string) => {
     if (!currentPortfolioId || !currentPortfolio) return;
     const portCurrencyCash = currentPortfolio.currency || "EUR";
-    const eurRateCash: number = portCurrencyCash === "EUR" ? 1 : 1 / getConversionRate(portCurrencyCash);
+    const eurRateCash = await eurRateOn(date, portCurrencyCash);
     const TX_NAMES = { deposit: "Dépôt de liquidités", withdrawal: "Retrait de liquidités", fees: "Frais", interests: "Intérêts" };
     const TX_TYPES = { deposit: "depot", withdrawal: "retrait", fees: "frais", interests: "interets" } as const;
     const newTransaction: DBTransaction = {
@@ -813,7 +845,9 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
       const pos = portfolioData[pid]?.positions.find(p => p.code === code);
       if (pos) {
         try {
-          await updatePositionStopLoss(pid, code, stopLoss);
+          // La vue consolidée affiche et saisit en EUR ; le stop est enregistré dans la devise du portefeuille
+          const rate = currentPortfolioId === "ALL" ? getConversionRate(portfolios.find(p => p.id === pid)?.currency || "EUR") : 1;
+          await updatePositionStopLoss(pid, code, stopLoss === undefined ? undefined : stopLoss * rate);
         } catch (e: any) {
           errors.push(String(e?.message ?? e));
         }
@@ -880,6 +914,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
     currentData,
     currentCash,
     cashAt,
+    getRateAt,
     handleCreatePortfolio,
     handleUpdatePortfolio,
     handleDeletePortfolio,
@@ -907,113 +942,52 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
     quotesLoading,
   };
 
+  /**
+   * Remet le taux devise → EUR de chaque transaction à celui de sa date. Ce taux, utilisé par la
+   * vue consolidée, n'est jamais saisi à la main : le recalculer n'écrase aucun choix.
+   */
   const backfillPortfolioToEurRates = async () => {
+    if (!(await confirmDialog({ description: "Recalculer le taux vers l'euro de chaque transaction, d'après les taux BCE à sa date ?\n\nSeule la vue consolidée est concernée. Les montants et les taux de change saisis dans les transactions ne changent pas.", confirmLabel: "Recalculer" }))) return;
     setBackfillLoading(true);
     setBackfillProgress("Chargement des transactions...");
-
-    const normalizeDate = (d: string): string => {
-      if (/^\d{2}\/\d{2}\/\d{4}$/.test(d)) {
-        const [day, month, year] = d.split('/');
-        return `${year}-${month}-${day}`;
-      }
-      return d.split('T')[0];
-    };
-
     try {
-      // Récupérer toutes les transactions sans taux EUR
-      const { data: rows, error } = await supabase
-        .from('transactions')
-        .select('id, portfolio_id, date')
-        .is('portfolio_to_eur_rate', null);
-      if (error) throw error;
-      if (!rows || rows.length === 0) {
-        setBackfillProgress("✅ Toutes les transactions ont déjà un taux EUR.");
-        setTimeout(() => setBackfillProgress(null), 4000);
-        setBackfillLoading(false);
-        return;
+      const transactions = await getTransactions();
+      const currencyOf = new Map(portfolios.map(p => [p.id, p.currency || "EUR"]));
+      setBackfillProgress("Chargement des taux passés...");
+      const today = new Date().toISOString().split("T")[0];
+      const { table } = await loadRates(transactions
+        .filter(t => (currencyOf.get(t.portfolioId) ?? "EUR") !== "EUR")
+        .map(t => toIsoDate(t.date)));
+
+      const idsByRate = new Map<number, string[]>();
+      let missing = 0;
+      for (const t of transactions) {
+        const currency = currencyOf.get(t.portfolioId) ?? "EUR";
+        const date = toIsoDate(t.date);
+        const perEur = rateOn(table, date, currency) ?? (date >= today ? getConversionRate(currency) : undefined);
+        if (perEur === undefined) { missing++; continue; }
+        const rate = 1 / perEur;
+        if (t.portfolioToEurRate !== undefined && Math.abs(t.portfolioToEurRate / rate - 1) < 1e-6) continue;
+        idsByRate.set(rate, [...(idsByRate.get(rate) ?? []), t.id]);
       }
 
-      const portfolioCurrencyMap: Record<string, string> = {};
-      portfolios.forEach(p => { portfolioCurrencyMap[p.id] = p.currency || "EUR"; });
-
-      const eurRows = rows.filter(r => (portfolioCurrencyMap[r.portfolio_id] || "EUR") === "EUR");
-      const nonEurRows = rows.filter(r => (portfolioCurrencyMap[r.portfolio_id] || "EUR") !== "EUR");
-
-      setBackfillProgress(`${rows.length} transaction(s) à traiter (${nonEurRows.length} en devise étrangère)...`);
-
-      // ── Récupération des taux historiques (Frankfurter / BCE) ────
-      const uniquePairs = new Set<string>();
-      nonEurRows.forEach(r => {
-        const cur = portfolioCurrencyMap[r.portfolio_id] || "EUR";
-        uniquePairs.add(`${normalizeDate(r.date)}|${cur}`);
-      });
-
-      const rateCache: Record<string, number> = {};
-      const pairs = Array.from(uniquePairs);
-      let fetched = 0;
-      for (const pair of pairs) {
-        const [date, currency] = pair.split('|');
-        setBackfillProgress(`Taux historiques : ${++fetched}/${pairs.length} (${currency} du ${date})`);
-        try {
-          const apiCurrency = currency === "GBX" ? "GBP" : currency;
-          const resp = await fetch(`https://api.frankfurter.app/${date}?from=EUR&to=${apiCurrency}`);
-          if (resp.ok) {
-            const data = await resp.json();
-            const eurToApi: number = data.rates?.[apiCurrency];
-            if (eurToApi && eurToApi > 0) {
-              let toEur = 1 / eurToApi;
-              if (currency === "GBX") toEur = toEur / 100; // 1 GBX = 1/100 GBP
-              rateCache[pair] = toEur;
-            }
-          }
-        } catch { /* on garde null pour cette paire */ }
-        await new Promise(res => setTimeout(res, 80)); // éviter le rate-limiting
-      }
-
-      // ── Mise à jour en base ──────────────────────────────────────
       setBackfillProgress("Mise à jour en base de données...");
       const BATCH = 100;
-
-      // Portefeuilles EUR : rate = 1
-      const eurIds = eurRows.map(r => r.id);
-      for (let i = 0; i < eurIds.length; i += BATCH) {
-        await supabase.from('transactions')
-          .update({ portfolio_to_eur_rate: 1 })
-          .in('id', eurIds.slice(i, i + BATCH));
-      }
-
-      // Portefeuilles non-EUR : regrouper par taux pour minimiser les requêtes
-      const rateToIds: Record<string, string[]> = {};
-      for (const row of nonEurRows) {
-        const cur = portfolioCurrencyMap[row.portfolio_id] || "EUR";
-        const key = `${normalizeDate(row.date)}|${cur}`;
-        const toEur = rateCache[key];
-        if (toEur !== undefined) {
-          const rateKey = String(toEur);
-          if (!rateToIds[rateKey]) rateToIds[rateKey] = [];
-          rateToIds[rateKey].push(row.id);
-        }
-      }
-      for (const [rateStr, ids] of Object.entries(rateToIds)) {
-        const rate = parseFloat(rateStr);
+      let updated = 0;
+      for (const [rate, ids] of idsByRate) {
         for (let i = 0; i < ids.length; i += BATCH) {
-          await supabase.from('transactions')
-            .update({ portfolio_to_eur_rate: rate })
-            .in('id', ids.slice(i, i + BATCH));
+          const batch = ids.slice(i, i + BATCH);
+          const { error } = await supabase.from("transactions").update({ portfolio_to_eur_rate: rate }).in("id", batch);
+          if (error) throw error;
+          updated += batch.length;
         }
       }
-
-      const missing = nonEurRows.length - Object.values(rateToIds).flat().length;
-      const msg = missing > 0
-        ? `✅ Terminé. ${missing} transaction(s) sans taux disponible (devise non supportée ou date trop ancienne).`
-        : "✅ Terminé. Tous les taux ont été mis à jour.";
-      setBackfillProgress(msg);
-      await refreshData();
-      setTimeout(() => setBackfillProgress(null), 6000);
+      setBackfillProgress(`✅ Terminé : ${updated} taux corrigé(s)${missing > 0 ? `, ${missing} transaction(s) sans taux disponible, laissée(s) telle(s) quelle(s)` : ""}.`);
     } catch (err: any) {
       setBackfillProgress("❌ Erreur : " + (err?.message ?? String(err)));
-      setTimeout(() => setBackfillProgress(null), 6000);
     } finally {
+      await refreshData();
+      setTimeout(() => setBackfillProgress(null), 6000);
       setBackfillLoading(false);
     }
   };
@@ -1135,7 +1109,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
           <div className="flex items-center gap-3">
             <TrendingUp className="size-6 sm:size-8 text-primary shrink-0" />
             <h1 className="text-lg sm:text-2xl md:text-3xl leading-tight">Suivi de Portefeuille Boursier</h1>
-            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.28</span>
+            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.29</span>
           </div>
 
           <PortfolioSelector
@@ -1202,7 +1176,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
                     className="gap-2"
                   >
                     <Globe className={`h-4 w-4 ${backfillLoading ? "animate-spin" : ""}`} />
-                    {backfillLoading ? "Mise à jour taux EUR…" : "Backfill taux EUR historiques"}
+                    {backfillLoading ? "Mise à jour taux EUR…" : "Recalculer les taux vers l'euro"}
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onClick={recalcAllPositions}
@@ -1262,6 +1236,11 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
             </div>
           )}
 
+          {fxHistoryIncomplete && (
+            <p className="mb-3 text-xs text-amber-600">
+              Certains taux de change passés n'ont pas pu être chargés : les valeurs à ces dates utilisent le taux du jour. Recharge la page pour réessayer.
+            </p>
+          )}
           <Outlet />
 
           <ImportTransactions

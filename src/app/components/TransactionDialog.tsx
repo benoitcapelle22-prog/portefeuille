@@ -8,6 +8,9 @@ import { Portfolio } from "./PortfolioSelector";
 import { Transaction } from "./TransactionForm";
 import { Loader2 } from "lucide-react";
 import { useExchangeRates } from "../hooks/useExchangeRates";
+import { useRateForDate } from "../hooks/useRateForDate";
+import { RateHint } from "./RateHint";
+import { normalizeCurrency, rateToInput, type Currency } from "../utils/fx";
 import { toast } from "sonner";
 import { SECTORS } from "./CurrentPositions";
 import { grossAmount, transactionTotal } from "../utils/positions";
@@ -26,8 +29,6 @@ export const SECTOR_MAP: Record<string, string> = {
   "Communication Services": "Services de communication", "Telecommunications": "Services de communication",
   "Telecom": "Services de communication", "Media": "Services de communication",
 };
-
-type Currency = "EUR" | "USD" | "GBP" | "GBX" | "CHF" | "JPY" | "CAD" | "DKK" | "SEK";
 
 interface TransactionDialogProps {
   open: boolean;
@@ -48,7 +49,7 @@ interface TransactionDialogProps {
     date?: string;
     unitPrice?: number;
     currency?: string;
-    conversionRate?: number; // convention stockée : 1 devise = ? EUR (= 1/taux affiché)
+    conversionRate?: number; // convention stockée : 1 devise du titre = ? devise du portefeuille (= 1/taux affiché)
     fees?: number;
     tff?: number;
     sector?: string;
@@ -97,6 +98,8 @@ export function TransactionDialog({
   const nameTouchedRef = useRef(false);
   const rateTouchedRef = useRef(false);
   const priceTouchedRef = useRef(false);
+  // Taux enregistré et son affichage arrondi : rouvrir puis enregistrer ne doit pas le modifier
+  const storedRateRef = useRef<{ text: string; rate: number } | null>(null);
 
   const { getConversionRate } = useExchangeRates();
 
@@ -109,6 +112,7 @@ export function TransactionDialog({
   const isEditMode = !!initialData?.editId;
   const portfolioCurrency = (effectivePortfolio?.currency as Currency) || "EUR";
   const isForeignCurrency = currency !== portfolioCurrency;
+  const { suggestion, loading: rateLoading } = useRateForDate(date, portfolioCurrency, currency, getConversionRate, open && isForeignCurrency);
   const showTFF = type === "achat" && portfolioCurrency === "EUR" && currency === "EUR";
 
   // ── Reset à la fermeture ───────────────────────────────────────
@@ -122,6 +126,7 @@ export function TransactionDialog({
       nameTouchedRef.current = false;
       rateTouchedRef.current = false;
       priceTouchedRef.current = false;
+      storedRateRef.current = null;
       if (debounceRef.current) clearTimeout(debounceRef.current);
     }
   }, [open]);
@@ -162,7 +167,8 @@ export function TransactionDialog({
         // Taux : convertir depuis la convention stockée (1/taux affiché) vers la convention affichée
         const storedRate = initialData.conversionRate ?? 1;
         const displayedRate = cur !== portfolioCurrency && storedRate > 0 ? 1 / storedRate : 1;
-        setConversionRate(displayedRate.toFixed(4));
+        setConversionRate(rateToInput(displayedRate));
+        storedRateRef.current = { text: rateToInput(displayedRate), rate: storedRate };
         rateTouchedRef.current = true; // empêcher l'écrasement auto
       }
     }
@@ -173,20 +179,12 @@ export function TransactionDialog({
     if (open && !initialData?.editId) { setCurrency(portfolioCurrency); setConversionRate("1"); }
   }, [open, portfolioCurrency]);
 
-  // ── Taux de change automatique quand devise change ───────────
+  // ── Taux de change automatique : celui de la date de l'opération ──
   useEffect(() => {
     if (!isForeignCurrency) { setConversionRate("1"); rateTouchedRef.current = false; return; }
     if (rateTouchedRef.current) return; // ne pas écraser si l'utilisateur a saisi manuellement
-    // getConversionRate retourne "1 EUR = ? devise"
-    // Pour obtenir "1 devise_action = ? devise_portefeuille" :
-    //   1 devise_action = (1 / rate_action) EUR = (1 / rate_action) * rate_portfolio devise_portefeuille
-    const rateCurrency = getConversionRate(currency);          // 1 EUR = ? devise_action
-    const ratePortfolio = getConversionRate(portfolioCurrency); // 1 EUR = ? devise_portefeuille
-    if (ratePortfolio > 0) {
-      const rate = rateCurrency / ratePortfolio;
-      setConversionRate(rate.toFixed(4));
-    }
-  }, [currency, portfolioCurrency, isForeignCurrency, getConversionRate]);
+    if (suggestion) setConversionRate(rateToInput(suggestion.rate)); // 1 devise du portefeuille = ? devise du titre
+  }, [currency, portfolioCurrency, isForeignCurrency, suggestion?.rate]);
 
   // ── Auto-fetch ticker + nom + secteur (mode création uniquement) ──
   useEffect(() => {
@@ -202,11 +200,8 @@ export function TransactionDialog({
           fetch(`/api/yahoo-search?q=${encodeURIComponent(trimmed)}`).then(r => r.ok ? r.json() : null).catch(() => null),
         ]);
         if (tickerRes?.price != null && !priceTouchedRef.current) setUnitPrice(Number(tickerRes.price).toFixed(4));
-        if (tickerRes?.currency) {
-          const apiCur = tickerRes.currency.toUpperCase() as Currency;
-          const known: Currency[] = ["EUR", "USD", "GBP", "GBX", "CHF", "JPY", "CAD", "DKK", "SEK"];
-          if (known.includes(apiCur)) { setCurrency(apiCur); rateTouchedRef.current = false; }
-        }
+        const apiCur = normalizeCurrency(tickerRes?.currency);
+        if (apiCur) { setCurrency(apiCur); rateTouchedRef.current = false; }
         const fetchedName = tickerRes?.name ?? searchRes?.name ?? null;
         if (fetchedName && !nameTouchedRef.current) setName(fetchedName);
         const fetchedSector = searchRes?.sector ?? null;
@@ -243,7 +238,10 @@ export function TransactionDialog({
   const keptTff  = isEditMode && type === initialData?.type ? (initialData?.tff || 0) : 0;
   const tffVal   = showTFF ? (parseFloat(tff) || 0) : keptTff;
   // Saisi « 1 EUR = ? devise », enregistré « 1 devise = ? portefeuille »
-  const storedConvRate = isForeignCurrency && convRate > 0 ? 1 / convRate : 1;
+  const unchangedRate = storedRateRef.current?.text === conversionRate && currency === initialData?.currency
+    ? storedRateRef.current.rate
+    : undefined;
+  const storedConvRate = isForeignCurrency && convRate > 0 ? unchangedRate ?? 1 / convRate : 1;
   const amounts = { type, quantity: qty, unitPrice: price, conversionRate: storedConvRate, fees: feesVal, tff: tffVal };
 
   const montantBrutDevise    = qty * price;
@@ -412,9 +410,11 @@ export function TransactionDialog({
                 <Label htmlFor="conversionRate" className="text-xs">
                   Taux de change — 1 {portfolioCurrency} = ? {currency}
                 </Label>
-                <Input id="conversionRate" type="number" step="0.0001" placeholder="1.0000" value={conversionRate}
+                <Input id="conversionRate" type="number" step="any" min="0" placeholder="1.0000" value={conversionRate}
                   onChange={e => { setConversionRate(e.target.value); rateTouchedRef.current = true; }}
                   className="h-8 text-sm" />
+                <RateHint suggestion={suggestion} loading={rateLoading} date={date} value={conversionRate}
+                  onUse={rate => { setConversionRate(rate); rateTouchedRef.current = false; }} />
               </div>
             )}
 
@@ -512,7 +512,7 @@ export function TransactionDialog({
 
           <div className="flex justify-end gap-2 pt-1">
             <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>Annuler</Button>
-            <Button type="submit" size="sm">{isEditMode ? "Enregistrer" : "Ajouter le mouvement"}</Button>
+            <Button type="submit" size="sm" disabled={rateLoading && !rateTouchedRef.current}>{isEditMode ? "Enregistrer" : "Ajouter le mouvement"}</Button>
           </div>
 
         </form>

@@ -239,7 +239,7 @@ export function EditDividendDialog({ open, onOpenChange, dividend, onSaved, onCr
                 <Label className="text-xs">Taux de change — 1 {form.currency} = ? {portfolioCurrency}</Label>
                 <Input
                   type="number"
-                  step="0.0001"
+                  step="any"
                   placeholder="1.0000"
                   value={form.conversionRate}
                   onChange={e => set("conversionRate", Number(e.target.value))}

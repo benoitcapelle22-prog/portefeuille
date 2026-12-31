@@ -1,4 +1,4 @@
-import { useMemo, useEffect } from "react";
+import { useCallback, useMemo, useEffect } from "react";
 import { Dashboard } from "../components/Dashboard";
 import { usePortfolio } from "../components/PortfolioLayout";
 import { useQuotes } from "../hooks/useQuotes";
@@ -6,7 +6,7 @@ import { valueCurrentPositions } from "../utils/positions";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 
 export function DashboardPage() {
-  const { currentData, currentPortfolio, currentPortfolioId, currentCash, cashAt, refreshData } = usePortfolio();
+  const { currentData, currentPortfolio, currentPortfolioId, currentCash, cashAt, getRateAt, refreshData } = usePortfolio();
 
   useEffect(() => {
     refreshData();
@@ -20,6 +20,7 @@ export function DashboardPage() {
     [currentData.positions]
   );
   const { quotesBySymbol } = useQuotes(symbols);
+  const quoteCurrency = useCallback((code: string) => quotesBySymbol[code]?.currency, [quotesBySymbol]);
 
   // Positions enrichies avec cours live, valeurs converties en devise portefeuille
   const positionsWithPrices = useMemo(
@@ -36,7 +37,8 @@ export function DashboardPage() {
         portfolioCurrency={currentPortfolio?.currency}
         cash={currentCash}
         cashAt={cashAt}
-        getConversionRate={getConversionRate}
+        getRateAt={getRateAt}
+        quoteCurrency={quoteCurrency}
       />
     </div>
   );
