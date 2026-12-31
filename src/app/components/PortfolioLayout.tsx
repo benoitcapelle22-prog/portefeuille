@@ -51,12 +51,19 @@ import { useExchangeRates } from "../hooks/useExchangeRates";
 import { useFxHistory } from "../hooks/useFxHistory";
 import { useQuotes } from "../hooks/useQuotes";
 import { fetchRateOn, loadRates } from "../../services/fxHistory";
-import { rateOn } from "../utils/fx";
+import { pairRate, rateOn } from "../utils/fx";
+import { formatDate } from "../utils/format";
+import type { CashOperation } from "./CashDialog";
 import { backfillHistoricalPrices } from "../../services/pricesHistory";
 import {
   buildPortfolioState,
   compareTransactions,
+  cashBalances,
   computeCash,
+  exchangeTransactions,
+  isExchange,
+  settlesInOwnCurrency,
+  type CashSettings,
   normalizeCode,
   portfolioToEur,
   toIsoDate,
@@ -87,6 +94,9 @@ import {
   findNewOversizedSales,
 } from "../utils/importPlan";
 
+const cashSettings = (p: Portfolio): CashSettings =>
+  ({ currency: p.currency || "EUR", cashByCurrencySince: p.fees?.cashByCurrencySince });
+
 export interface PortfolioData {
   transactions: Transaction[];
   positions: Position[];
@@ -102,6 +112,8 @@ export interface PortfolioContextType {
   currentCash: number;
   /** Mêmes liquidités, arrêtées à une date incluse. */
   cashAt: (date: string) => number;
+  /** Soldes par devise, aujourd'hui ou à une date passée. */
+  cashBalancesAt: (date?: string) => { currency: string; cash: number }[];
   /** Taux « 1 EUR = ? devise » à une date ; taux du jour à partir d'aujourd'hui. */
   getRateAt: (date: string) => (currency: string) => number;
   handleCreatePortfolio: (portfolio: Omit<Portfolio, "id">) => Promise<void>;
@@ -114,7 +126,8 @@ export interface PortfolioContextType {
   handleEditTransaction: (updated: Transaction) => Promise<void>;
   findTransaction: (id: string) => Transaction | undefined;
   handlePositionAction: (action: 'achat' | 'vente' | 'dividende', position: Position, portfolioId?: string) => void;
-  handleUpdateCash: (amount: number, type: "deposit" | "withdrawal" | "fees" | "interests", date: string) => Promise<void>;
+  /** Renvoie faux si rien n'a été enregistré. */
+  handleUpdateCash: (operation: CashOperation) => Promise<boolean>;
   handleUpdateStopLoss: (code: string, stopLoss: number | undefined) => Promise<void>;
   handleUpdateSector: (code: string, sector: string | undefined) => Promise<void>;
   handleUpdateCurrentPrice: (code: string, manualCurrentPrice: number | undefined) => Promise<void>;
@@ -457,14 +470,25 @@ export function PortfolioLayout() {
   }, [portfolioData, portfolios]);
   const { getRateAt, incomplete: fxHistoryIncomplete } = useFxHistory(fxFrom, getConversionRate);
 
-  const { currentCash, cashAt } = useMemo(() => {
+  const { currentCash, cashAt, cashBalancesAt } = useMemo(() => {
     const shown = currentPortfolioId === "ALL" ? portfolios : portfolios.filter(p => p.id === currentPortfolioId);
     const currency = currentPortfolioId === "ALL" ? "EUR" : shown[0]?.currency || "EUR";
-    const sum = (cashOf: (p: Portfolio) => number, getRate = getConversionRate) =>
-      totalCash(shown.map(p => ({ currency: p.currency, cash: cashOf(p) })), currency, getRate);
+    /** Solde de chaque devise, tous portefeuilles affichés confondus. */
+    const cashBalancesAt = (date?: string) => {
+      const byCurrency = new Map<string, number>();
+      for (const p of shown) {
+        const settings = cashSettings(p);
+        const own = !date && !settings.cashByCurrencySince
+          ? [{ currency: settings.currency, cash: p.cash || 0 }]
+          : cashBalances(portfolioData[p.id]?.transactions ?? [], settings, date);
+        for (const b of own) byCurrency.set(b.currency, (byCurrency.get(b.currency) ?? 0) + b.cash);
+      }
+      return Array.from(byCurrency, ([c, cash]) => ({ currency: c, cash }));
+    };
     return {
-      currentCash: sum(p => p.cash || 0),
-      cashAt: (date: string) => sum(p => computeCash(portfolioData[p.id]?.transactions ?? [], date), getRateAt(date)),
+      currentCash: totalCash(cashBalancesAt(), currency, getConversionRate),
+      cashAt: (date: string) => totalCash(cashBalancesAt(date), currency, getRateAt(date)),
+      cashBalancesAt,
     };
   }, [currentPortfolioId, portfolioData, portfolios, getConversionRate, getRateAt]);
 
@@ -689,10 +713,18 @@ export function PortfolioLayout() {
   // ============================================================
 
   const handleDeleteTransaction = async (id: string) => {
-    if (!(await confirmDialog({ description: "Supprimer cette transaction ?", confirmLabel: "Supprimer", variant: "destructive" }))) return;
+    const target = currentData.transactions.find(t => t.id === id);
+    const exchange = target && isExchange(target);
+    if (!(await confirmDialog({ description: exchange ? "Supprimer ce change ? Ses deux lignes seront supprimées." : "Supprimer cette transaction ?", confirmLabel: "Supprimer", variant: "destructive" }))) return;
     if (!currentPortfolioId || currentPortfolioId === "ALL") return;
 
-    await dbDeleteTransaction(id);
+    if (exchange) {
+      const ids = currentData.transactions.filter(t => t.code === target.code).map(t => t.id);
+      const { error } = await supabase.from("transactions").delete().in("id", ids);
+      if (error) { toast.error("Le change n'a pas pu être supprimé."); return; }
+    } else {
+      await dbDeleteTransaction(id);
+    }
     try {
       await rebuildPortfolio(currentPortfolioId);
     } catch (err) {
@@ -811,30 +843,68 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
   }
 };
 
-  const handleUpdateCash = async (amount: number, type: "deposit" | "withdrawal" | "fees" | "interests", date: string) => {
-    if (!currentPortfolioId || !currentPortfolio) return;
-    const portCurrencyCash = currentPortfolio.currency || "EUR";
-    const eurRateCash = await eurRateOn(date, portCurrencyCash);
-    const TX_NAMES = { deposit: "Dépôt de liquidités", withdrawal: "Retrait de liquidités", fees: "Frais", interests: "Intérêts" };
-    const TX_TYPES = { deposit: "depot", withdrawal: "retrait", fees: "frais", interests: "interets" } as const;
-    const newTransaction: DBTransaction = {
-      id: crypto.randomUUID(),
-      portfolioId: currentPortfolioId,
-      date,
-      code: "CASH",
-      name: TX_NAMES[type],
-      type: TX_TYPES[type],
-      quantity: 1,
-      unitPrice: amount,
-      fees: 0,
-      tff: 0,
-      currency: currentPortfolio.currency,
-      conversionRate: 1,
-      portfolioToEurRate: eurRateCash,
-    };
-    await dbAddTransaction(newTransaction);
-    await recalcCashFromDB(currentPortfolioId);
+  const handleUpdateCash = async (operation: CashOperation): Promise<boolean> => {
+    if (!currentPortfolioId || !currentPortfolio) {
+      toast.error("Sélectionnez un portefeuille pour gérer ses liquidités.");
+      return false;
+    }
+    const { date } = operation;
+    const portfolioCurrency = currentPortfolio.currency || "EUR";
+    const settings = cashSettings(currentPortfolio);
+    const foreign = (operation.type === "exchange" ? [operation.from, operation.to] : [operation.currency])
+      .filter(c => c !== portfolioCurrency);
+    if (foreign.length > 0 && !settlesInOwnCurrency(date, settings)) {
+      toast.error(`Avant le ${formatDate(settings.cashByCurrencySince ?? date)}, ce compte est entièrement en ${portfolioCurrency}. Choisissez une date plus récente.`);
+      return false;
+    }
+
+    try {
+      const toEur = await eurRateOn(date, portfolioCurrency);
+      /** 1 devise = ? devise du portefeuille, à la date de l'opération. */
+      const rateToPortfolio = async (currency: string): Promise<number> => {
+        if (currency === portfolioCurrency) return 1;
+        const own = await eurRateOn(date, currency);
+        if (own && toEur) return own / toEur;
+        toast.warning(`Taux ${currency} du ${formatDate(date)} indisponible : taux du jour utilisé.`);
+        return pairRate(currency, portfolioCurrency, getConversionRate);
+      };
+
+      let rows: Omit<Transaction, "id">[];
+      if (operation.type === "exchange") {
+        // Le taux du marché ne sert que si aucune des deux devises n'est celle du portefeuille
+        const direct = operation.from === portfolioCurrency || operation.to === portfolioCurrency;
+        rows = exchangeTransactions(operation, portfolioCurrency, direct ? 1 : await rateToPortfolio(operation.from));
+      } else {
+        const TX_NAMES = { deposit: "Dépôt de liquidités", withdrawal: "Retrait de liquidités", fees: "Frais", interests: "Intérêts" };
+        const TX_TYPES = { deposit: "depot", withdrawal: "retrait", fees: "frais", interests: "interets" } as const;
+        rows = [{
+          date,
+          code: "CASH",
+          name: TX_NAMES[operation.type],
+          type: TX_TYPES[operation.type],
+          quantity: 1,
+          unitPrice: operation.amount,
+          fees: 0,
+          tff: 0,
+          currency: operation.currency as Transaction["currency"],
+          conversionRate: await rateToPortfolio(operation.currency),
+        }];
+      }
+      // Une seule requête : les deux lignes d'un change sont enregistrées ensemble, ou pas du tout
+      await bulkAddTransactions(rows.map(r => ({ ...r, id: crypto.randomUUID(), portfolioId: currentPortfolioId, portfolioToEurRate: toEur })));
+    } catch (err) {
+      console.error("Erreur liquidités:", err);
+      toast.error("L'opération n'a pas pu être enregistrée.");
+      return false;
+    }
+    try {
+      await recalcCashFromDB(currentPortfolioId);
+    } catch (err) {
+      console.error("Erreur recalcul liquidités:", err);
+      toast.error("Opération enregistrée, mais le recalcul des liquidités a échoué. Lancez « Recalcul des positions ».");
+    }
     await refreshData();
+    return true;
   };
 
   const handleUpdateStopLoss = async (code: string, stopLoss: number | undefined) => {
@@ -914,6 +984,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
     currentData,
     currentCash,
     cashAt,
+    cashBalancesAt,
     getRateAt,
     handleCreatePortfolio,
     handleUpdatePortfolio,
@@ -1109,7 +1180,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
           <div className="flex items-center gap-3">
             <TrendingUp className="size-6 sm:size-8 text-primary shrink-0" />
             <h1 className="text-lg sm:text-2xl md:text-3xl leading-tight">Suivi de Portefeuille Boursier</h1>
-            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.29</span>
+            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.30</span>
           </div>
 
           <PortfolioSelector

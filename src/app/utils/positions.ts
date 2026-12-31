@@ -7,7 +7,9 @@
  * Conventions :
  *  - `unitPrice` est en devise du titre ; `conversionRate` = 1 devise du titre → devise du portefeuille ;
  *  - `fees`, `tff` et `tax` sont saisis en devise du portefeuille : ils ne sont jamais reconvertis ;
- *  - dépôts, retraits, frais et intérêts portent leur montant dans `unitPrice`, en devise du portefeuille.
+ *  - dépôts, retraits, frais et intérêts portent leur montant dans `unitPrice`, dans leur propre devise
+ *    (`currency`), et `conversionRate` le ramène en devise du portefeuille, comme pour un titre ;
+ *  - un change est un retrait et un dépôt de même code (« CHANGE-… »), enregistrés ensemble.
  */
 
 import type { Transaction } from "../components/TransactionForm";
@@ -61,7 +63,7 @@ export function transactionTotal(t: Amounts): number {
     case "achat":     return purchaseCost(t);
     case "vente":     return saleProceeds(t);
     case "dividende": return netDividend(t);
-    default:          return t.unitPrice;
+    default:          return t.unitPrice * (t.conversionRate || 1);
   }
 }
 
@@ -88,6 +90,72 @@ export function computeCash(transactions: readonly Transaction[], upTo?: string)
     (cash, t) => (upTo && toIsoDate(t.date) > upTo ? cash : cash + cashImpact(t)),
     0
   );
+}
+
+/** Réglages d'un portefeuille utiles aux liquidités. */
+export interface CashSettings {
+  currency: string;
+  /** Date (YYYY-MM-DD) à partir de laquelle le compte garde un solde par devise ; absente : tout est converti. */
+  cashByCurrencySince?: string;
+}
+
+/** Le compte règle-t-il cette opération dans sa propre devise, sans la convertir ? */
+export function settlesInOwnCurrency(date: string, settings: CashSettings): boolean {
+  return !!settings.cashByCurrencySince && toIsoDate(date) >= settings.cashByCurrencySince;
+}
+
+/** Devise du solde où une opération est réglée : les pence sont tenus en livres. */
+export function settlementCurrency(t: Pick<Transaction, "date" | "currency">, settings: CashSettings): string {
+  if (!settlesInOwnCurrency(t.date, settings)) return settings.currency;
+  const currency = normalizeCurrency(t.currency) ?? settings.currency;
+  return currency === "GBX" ? "GBP" : currency;
+}
+
+/** Solde de chaque devise d'UN portefeuille, éventuellement arrêté à une date incluse. */
+export function cashBalances(
+  transactions: readonly Transaction[], settings: CashSettings, upTo?: string
+): { currency: string; cash: number }[] {
+  const balances = new Map<string, number>([[settings.currency, 0]]);
+  for (const t of transactions) {
+    if (upTo && toIsoDate(t.date) > upTo) continue;
+    const currency = settlementCurrency(t, settings);
+    // Frais et impôt sont saisis en devise du portefeuille : ils repassent par le même taux
+    const toOwn = currency === settings.currency ? 1 : 1 / (t.conversionRate || 1) / (normalizeCurrency(t.currency) === "GBX" ? 100 : 1);
+    balances.set(currency, (balances.get(currency) ?? 0) + cashImpact(t) * toOwn);
+  }
+  return [...balances]
+    .filter(([currency, cash]) => currency === settings.currency || Math.abs(cash) >= 0.005)
+    .map(([currency, cash]) => ({ currency, cash }));
+}
+
+const EXCHANGE_PREFIX = "CHANGE-";
+
+/** Opération de change : ses deux lignes portent le même code et ne se modifient pas séparément. */
+export function isExchange(t: Pick<Transaction, "code">): boolean {
+  return (t.code || "").startsWith(EXCHANGE_PREFIX);
+}
+
+/**
+ * Les deux lignes d'un change. Leur valeur en devise du portefeuille est la même : le taux retenu
+ * est celui réellement obtenu, marge du courtier comprise.
+ * @param soldRate 1 devise vendue = ? devise du portefeuille ; ignoré si une des devises est celle du portefeuille
+ */
+export function exchangeTransactions(
+  e: { date: string; from: string; sold: number; to: string; bought: number },
+  portfolioCurrency: string,
+  soldRate: number
+): Omit<Transaction, "id">[] {
+  const value = e.from === portfolioCurrency ? e.sold : e.to === portfolioCurrency ? e.bought : e.sold * soldRate;
+  const common = {
+    date: e.date,
+    code: EXCHANGE_PREFIX + crypto.randomUUID().slice(0, 8).toUpperCase(),
+    name: `Change ${e.from} → ${e.to}`,
+    quantity: 1, fees: 0, tff: 0,
+  };
+  return [
+    { ...common, type: "retrait", unitPrice: e.sold, currency: e.from as Transaction["currency"], conversionRate: value / e.sold },
+    { ...common, type: "depot", unitPrice: e.bought, currency: e.to as Transaction["currency"], conversionRate: value / e.bought },
+  ];
 }
 
 // ── Rejeu des transactions ───────────────────────────────────────────────────
@@ -460,9 +528,6 @@ export function withFxDetails<T extends { transactions: Transaction[]; positions
 
 /** Exprime en EUR une transaction d'un portefeuille en devise, au taux donné. */
 export function transactionToEur<T extends Transaction>(t: T, toEur: number): T {
-  if (t.type === "depot" || t.type === "retrait" || t.type === "frais" || t.type === "interets") {
-    return { ...t, unitPrice: t.unitPrice * toEur };
-  }
   return {
     ...t,
     conversionRate: (t.conversionRate || 1) * toEur,

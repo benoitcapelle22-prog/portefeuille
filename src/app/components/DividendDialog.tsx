@@ -9,9 +9,10 @@ import { Transaction } from "./TransactionForm";
 import { useExchangeRates } from "../hooks/useExchangeRates";
 import { useRateForDate } from "../hooks/useRateForDate";
 import { RateHint } from "./RateHint";
+import { formatCurrency } from "../utils/format";
 import { rateToInput, type Currency } from "../utils/fx";
 import { toast } from "sonner";
-import { grossAmount, netDividend } from "../utils/positions";
+import { grossAmount, netDividend, settlementCurrency } from "../utils/positions";
 
 
 export interface DividendDialogProps {
@@ -171,6 +172,8 @@ export function DividendDialog({
   const amounts = { type: "dividende" as const, quantity: qty, unitPrice: div, conversionRate: isForeignCurrency ? convRate : 1, tax: taxVal };
   const grossConverted  = grossAmount(amounts);
   const net             = netDividend(amounts);
+  // Compte à soldes par devise : ce qui entre dans le solde de la devise du titre
+  const settledIn = settlementCurrency({ date, currency }, { currency: portfolioCurrency, cashByCurrencySince: effectivePortfolio?.fees?.cashByCurrencySince });
   const hasValues       = qty > 0 && div > 0;
 
   // ── Soumission ───────────────────────────────────────────────
@@ -339,6 +342,11 @@ export function DividendDialog({
             <p className="text-sm text-muted-foreground">
               Net : {hasValues ? net.toFixed(2) : "—"} {portSymbol}
             </p>
+            {settledIn !== portfolioCurrency && hasValues && (
+              <p className="text-sm text-muted-foreground">
+                Solde {settledIn} crédité : {formatCurrency(net / convRate / (currency === "GBX" ? 100 : 1), settledIn)}
+              </p>
+            )}
           </div>
 
           <div className="flex justify-end gap-2 pt-1">

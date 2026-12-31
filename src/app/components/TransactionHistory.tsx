@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { Card, CardContent } from "./ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 import { Badge } from "./ui/badge";
@@ -11,7 +12,7 @@ import { TransactionDialog } from "./TransactionDialog";
 import { DividendDialog } from "./DividendDialog";
 import { Portfolio } from "./PortfolioSelector";
 import * as XLSX from "xlsx";
-import { transactionTotal } from "../utils/positions";
+import { isExchange, transactionTotal } from "../utils/positions";
 import { formatCurrency as formatCurrencyUtil, formatCurrencyRange, formatDate as formatDateUtil } from "../utils/format";
 
 interface TransactionHistoryProps {
@@ -245,6 +246,10 @@ export function TransactionHistory({
   const openEdit = (row: Transaction) => {
     // En vue consolidée, `row` est converti en EUR : on édite la transaction enregistrée.
     const tx = findTransaction?.(row.id) ?? row;
+    if (isExchange(tx)) {
+      toast.info("Un change ne se modifie pas : supprimez-le, puis saisissez-le à nouveau dans « Liquidités ».");
+      return;
+    }
     const portfolioId = tx.portfolioId ?? currentPortfolioId ?? undefined;
 
     if (tx.type === "achat" || tx.type === "vente") {
@@ -412,9 +417,9 @@ export function TransactionHistory({
                           <TableCell className="font-medium">{transaction.portfolioCode || "-"}</TableCell>
                         )}
                         <TableCell>{formatDate(transaction.date)}</TableCell>
-                        <TableCell className="font-medium">{transaction.code}</TableCell>
+                        <TableCell className="font-medium">{isExchange(transaction) ? "CHANGE" : transaction.code}</TableCell>
                         <TableCell>{transaction.name}</TableCell>
-                        <TableCell>{getTypeBadge(transaction.type)}</TableCell>
+                        <TableCell>{isExchange(transaction) ? <Badge className="bg-slate-600">Change</Badge> : getTypeBadge(transaction.type)}</TableCell>
                         <TableCell className="text-right">{transaction.quantity}</TableCell>
                         <TableCell className="text-right">
                           {formatCurrencyRange(transaction.unitPrice, transaction.currency || portfolioCurrency, 2, 6)}

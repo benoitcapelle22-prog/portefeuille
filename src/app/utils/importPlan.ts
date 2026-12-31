@@ -21,13 +21,10 @@ export type ImportedRow = Omit<Transaction, "id" | "currency" | "conversionRate"
   conversionRate?: number;
 };
 
-const CASH_TYPES = ["depot", "retrait", "frais", "interets"];
-
 /** Un taux de 1 entre deux devises différentes est une valeur par défaut, pas un taux. */
 function needsRate(row: ImportedRow, portfolioCurrency: string): boolean {
   const currency = row.currency ? normalizeCurrency(row.currency) : portfolioCurrency;
-  return currency !== portfolioCurrency && !CASH_TYPES.includes(row.type)
-    && (!row.conversionRate || row.conversionRate === 1);
+  return currency !== portfolioCurrency && (!row.conversionRate || row.conversionRate === 1);
 }
 
 /** Dates dont il faut charger les taux avant `completeImportedRows`. */
