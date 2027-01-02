@@ -5,9 +5,9 @@ import type { Position } from "./CurrentPositions";
 import { usePortfolio } from "./PortfolioLayout";
 import { usePriceSeries } from "../hooks/usePriceSeries";
 import {
-  annualize, benchmarkGrowth, benchmarkReturn, computePerformance, findPriceIssues, maxDrawdown, neededPrices, type PerformanceAccount,
+  addDays, annualize, benchmarkGrowth, benchmarkReturn, computePerformance, findPriceIssues, maxDrawdown, neededPrices, type PerformanceAccount,
 } from "../utils/performance";
-import { toIsoDate } from "../utils/positions";
+import { normalizeCode } from "../utils/positions";
 import { formatCurrency, formatDate, formatMonthYear, formatNumber, formatSignedPercent } from "../utils/format";
 
 /** ETF qui réinvestissent leurs dividendes : la comparaison est juste avec un portefeuille qui en encaisse. */
@@ -15,6 +15,8 @@ const BENCHMARKS = [
   { code: "CW8.PA", label: "MSCI World" },
   { code: "CACC.PA", label: "CAC 40" },
 ] as const;
+/** Les années précédentes ne sont pas mesurées ; leurs opérations donnent la valeur de départ. */
+const SINCE = "2021-01-01";
 const STORAGE_KEY = "perf_benchmark";
 
 const tone = (v: number) => (v >= 0 ? "text-positive" : "text-negative");
@@ -58,18 +60,14 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
   const [chosen, setChosen] = useState(() => localStorage.getItem(STORAGE_KEY));
   const benchmark = BENCHMARKS.find(b => b.code === chosen) ?? BENCHMARKS[0];
 
-  const held = useMemo(() => neededPrices(accounts, today), [accounts, today]);
-  const first = held.map(n => n.from).sort()[0];
+  const held = useMemo(() => neededPrices(accounts, today, SINCE), [accounts, today]);
   const series = usePriceSeries(held);
-  const indexFrom = useMemo(() => {
-    const dates = accounts.flatMap(a => a.transactions.map(t => toIsoDate(t.date))).sort();
-    return [first, dates[0]].filter(Boolean).sort()[0];
-  }, [accounts, first]);
-  const indexSeries = usePriceSeries(indexFrom ? [{ code: benchmark.code, from: `${Number(indexFrom.slice(0, 4)) - 1}-12-01`, to: today }] : []);
+  const indexSeries = usePriceSeries([{ code: benchmark.code, from: addDays(SINCE, -31), to: today }]);
 
   const result = useMemo(() => {
     if (!series) return null;
-    const ctx = { currency, today, getRateAt, series };
+    const ctx = { currency, today, since: SINCE, getRateAt, series };
+    const measured = new Set(held.map(n => n.code));
     const inputs: PerformanceAccount[] = accounts.map(({ portfolio, transactions }) => ({
       id: portfolio.id, name: portfolio.name, transactions,
       settings: { currency: portfolio.currency || "EUR", cashByCurrencySince: portfolio.fees?.cashByCurrencySince },
@@ -80,16 +78,16 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
       byAccount: inputs.length > 1
         ? inputs.flatMap(a => { const perf = computePerformance([a], ctx); return perf ? [{ id: a.id, name: a.name, perf }] : []; })
         : [],
-      issues: findPriceIssues(accounts.flatMap(a => a.transactions), ctx),
+      issues: findPriceIssues(accounts.flatMap(a => a.transactions).filter(t => measured.has(normalizeCode(t.code))), ctx),
     };
-  }, [series, currency, today, getRateAt, accounts, positions]);
+  }, [series, held, currency, today, getRateAt, accounts, positions]);
 
   const choose = (code: string) => { localStorage.setItem(STORAGE_KEY, code); setChosen(code); };
 
   const body = () => {
     if (!result) return <p className="py-8 text-center text-sm text-muted-foreground">Chargement des cours passés…</p>;
     const { overall, byAccount, issues } = result;
-    if (!overall) return <p className="py-8 text-center text-sm text-muted-foreground">Aucune opération à mesurer.</p>;
+    if (!overall) return <p className="py-8 text-center text-sm text-muted-foreground">Rien à mesurer depuis le {formatDate(SINCE)}.</p>;
 
     const index = indexSeries?.[benchmark.code];
     const ctx = { currency, getRateAt };
@@ -130,7 +128,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
 
         <div className="grid gap-4 sm:grid-cols-3">
           <div>
-            <p className="text-sm font-medium text-muted-foreground">Depuis le {formatDate(start)}</p>
+            <p className="text-sm font-medium text-muted-foreground">Depuis le {formatDate(addDays(start, 1))}</p>
             <p className={`text-2xl font-bold ${tone(overall.total)}`}>{percent(overall.total)}</p>
             <p className="text-xs text-muted-foreground">{benchmark.label} : {percent(indexTotal)}</p>
           </div>
@@ -169,13 +167,13 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
         <div className={byAccount.length > 1 ? "grid gap-6 md:grid-cols-2 items-start" : ""}>
           <ComparisonTable title="Année" label={benchmark.label} rows={overall.years.map(y => ({
             key: String(y.year),
-            name: y.from === start && !start.endsWith("-12-31") ? `${y.year} (dès le ${formatDate(y.from, { day: "numeric", month: "short" })})`
+            name: y.from === start && !start.endsWith("-12-31") ? `${y.year} (dès le ${formatDate(addDays(y.from, 1), { day: "numeric", month: "short" })})`
               : y.to === today && !today.endsWith("-12-31") ? `${y.year} (en cours)` : String(y.year),
             own: y.value, index: benchmarkReturn(index, y.from, y.to, ctx),
           }))} />
           {byAccount.length > 1 && (
             <ComparisonTable title="Portefeuille" label={benchmark.label} rows={byAccount.map(({ id, name, perf }) => ({
-              key: id, name: `${name} (depuis ${formatMonthYear(perf.points[0].date)})`,
+              key: id, name: `${name} (depuis ${formatMonthYear(addDays(perf.points[0].date, 1))})`,
               own: perf.total, index: benchmarkReturn(index, perf.points[0].date, today, ctx),
             }))} />
           )}
@@ -184,6 +182,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
         <details className="text-sm text-muted-foreground">
           <summary className="cursor-pointer">Comment c'est calculé</summary>
           <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
+            <li>La mesure commence au plus tôt le {formatDate(SINCE)}. Les titres et liquidités détenus avant comptent pour leur valeur à cette date.</li>
             <li>Un dépôt n'est pas compté comme un gain, ni un retrait comme une perte. Un retrait oublié améliore à tort le résultat.</li>
             <li>Les liquidités, les dividendes encaissés, les frais et les changes sont compris, tout est en {currency}.</li>
             <li>L'indice est représenté par un ETF qui réinvestit les dividendes ({benchmark.code}), frais du fonds compris.</li>

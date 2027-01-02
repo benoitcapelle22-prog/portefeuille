@@ -36,6 +36,8 @@ export interface PerformanceContext {
   /** Devise du résultat. */
   currency: string;
   today: string;
+  /** Premier jour mesuré : ce qui est détenu la veille sert de valeur de départ. */
+  since?: string;
   /** « 1 EUR = ? devise » à une date. */
   getRateAt: (date: string) => GetRate;
   /** Cours passés, par code normalisé. */
@@ -50,12 +52,12 @@ export interface Performance {
   /** Années où de l'argent était investi, la plus récente d'abord ; rendement en fraction (0,1 = 10 %). */
   years: { year: number; from: string; to: string; value: number }[];
   total: number;
-  /** Dépôts supposés faute d'être saisis, par compte, au plus fort et dans la devise du compte. */
+  /** Dépôts supposés pendant la période, faute d'être saisis, par compte, au plus fort et dans la devise du compte. */
   missingDeposits: { account: string; amount: number; currency: string }[];
 }
 
 const DAY = 86_400_000;
-const addDays = (date: string, days: number) => new Date(Date.parse(date) + days * DAY).toISOString().slice(0, 10);
+export const addDays = (date: string, days: number) => new Date(Date.parse(date) + days * DAY).toISOString().slice(0, 10);
 
 /** Dernier cours connu à cette date. */
 export function closeOn(series: PriceSeries | undefined, date: string): number | undefined {
@@ -130,7 +132,8 @@ export function computePerformance(accounts: readonly PerformanceAccount[], ctx:
   if (prepared.length === 0) return null;
 
   const first = prepared.map(a => a.transactions[0].date).sort()[0];
-  const dates = valuationDates(first, today, prepared.flatMap(a => a.flows.map(f => f.date)));
+  const since = ctx.since && ctx.since > first ? ctx.since : first;
+  const dates = valuationDates(since, today, prepared.flatMap(a => a.flows.map(f => f.date)));
   const codes = [...new Set(prepared.flatMap(a => a.transactions.map(t => normalizeCode(t.code))))].filter(c => ctx.series[c]);
   const quoteCurrency = (code: string) => ctx.series[code]?.currency;
 
@@ -186,7 +189,8 @@ export function computePerformance(accounts: readonly PerformanceAccount[], ctx:
     points, years,
     total: growth - 1,
     missingDeposits: prepared.map(a => ({
-      account: a.name, currency: a.settings.currency, amount: Math.max(0, ...a.flows.map(f => f.assumed)),
+      account: a.name, currency: a.settings.currency, amount: Math.max(0, ...a.flows
+        .filter((f, i) => f.date >= since && f.assumed > (a.flows[i - 1]?.assumed ?? 0)).map(f => f.assumed)),
     })).filter(m => m.amount >= 1),
   };
 }
@@ -259,8 +263,11 @@ export function findPriceIssues(transactions: readonly Transaction[], ctx: Pick<
   return { missing: [...missing].sort(), inconsistent: [...inconsistent].sort() };
 }
 
-/** Période de cours utile à chaque titre : de sa première opération à sa vente complète, sinon à aujourd'hui. */
-export function neededPrices(accounts: readonly { transactions: readonly Transaction[] }[], today: string): { code: string; from: string; to: string }[] {
+/**
+ * Période de cours utile à chaque titre : de sa première opération à sa vente complète, sinon à aujourd'hui.
+ * Un titre entièrement vendu avant `since` est laissé de côté.
+ */
+export function neededPrices(accounts: readonly { transactions: readonly Transaction[] }[], today: string, since = ""): { code: string; from: string; to: string }[] {
   const needed = new Map<string, { code: string; from: string; to: string }>();
   for (const { transactions } of accounts) {
     const open = new Set(replayTransactions(transactions, today).positions.map(p => normalizeCode(p.code)));
@@ -278,5 +285,5 @@ export function neededPrices(accounts: readonly { transactions: readonly Transac
     }
   }
   // Quelques jours de marge au début : le premier jour peut être férié
-  return [...needed.values()].map(n => ({ ...n, from: addDays(n.from, -10) }));
+  return [...needed.values()].filter(n => n.to >= since).map(n => ({ ...n, from: addDays(n.from, -10) }));
 }

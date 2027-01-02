@@ -95,6 +95,20 @@ describe("computePerformance", () => {
     expect(perf.total).toBeCloseTo(0.1);
   });
 
+  it("part de la valeur détenue quand la mesure commence plus tard", () => {
+    const perf = computePerformance([account([tx("achat", "2023-05-02", 10, 10), ...buy.map(t => ({ ...t, date: "2024-01-03" }))])],
+      context({ since: "2024-06-03", series: { AAA: series("EUR", ["2023-05-02", 10], ["2024-01-02", 100], ["2024-06-03", 110], ["2024-09-02", 121]) } }))!;
+    expect(perf.points[0]).toEqual({ date: "2024-06-02", growth: 1 });
+    expect(perf.total).toBeCloseTo(0.21);
+    expect(perf.missingDeposits).toEqual([]);
+  });
+
+  it("ignore un compte vidé avant le début de la mesure", () => {
+    const closed = [...buy, tx("vente", "2024-06-03", 10, 110), tx("retrait", "2024-06-03", 1, 1100)];
+    expect(computePerformance([account(closed)], context({ since: "2024-09-01" }))).toBeNull();
+    expect(neededPrices([{ transactions: closed }], "2024-12-31", "2024-09-01")).toEqual([]);
+  });
+
   it("n'a rien à mesurer sans opération", () => {
     expect(computePerformance([account([])], context())).toBeNull();
   });
