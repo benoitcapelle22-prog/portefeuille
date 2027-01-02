@@ -25,7 +25,7 @@ const STORAGE_KEY = "perf_benchmark";
 const PERIOD_KEY = "perf_period";
 
 const tone = (v: number) => (v >= 0 ? "text-positive" : "text-negative");
-const percent = (v: number | undefined) => (v === undefined ? "—" : formatSignedPercent(v * 100, 1));
+const percent = (v: number | undefined) => (v === undefined ? "—" : formatSignedPercent(Math.round(v * 1000) / 10 || 0, 1)); // « || 0 » évite « -0,0 % »
 const gap = (a: number, b: number | undefined) => (b === undefined ? "—" : `${a - b > 0 ? "+" : ""}${formatNumber((a - b) * 100, 1)} pts`);
 
 function ComparisonTable({ title, label, rows }: {
@@ -108,9 +108,14 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
     const annualized = annualize(overall.total, start, today);
     const drawdown = maxDrawdown(overall.points);
     const indexDrawdown = indexGrowth.length > 0 ? maxDrawdown(indexGrowth) : undefined;
+    const short = years === 0 && overall.points.length < 20;
     const chart = overall.points.map((p, i) => ({
       date: p.date, own: (p.growth - 1) * 100, index: indexGrowth[i] ? (indexGrowth[i].growth - 1) * 100 : undefined,
     }));
+
+    const levels = chart.flatMap(c => [c.own, c.index ?? 0]);
+    const spread = Math.max(...levels) - Math.min(...levels);
+    const axisDigits = spread < 0.5 ? 2 : spread < 5 ? 1 : 0;
 
     return (
       <div className="space-y-6">
@@ -164,8 +169,8 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={chart}>
               <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="date" tickFormatter={formatMonthYear} minTickGap={40} />
-              <YAxis width={55} tickFormatter={(v: number) => `${formatNumber(v, 0)} %`} />
+              <XAxis dataKey="date" tickFormatter={d => (short ? formatDate(d, { day: "numeric", month: "short" }) : formatMonthYear(d))} minTickGap={40} />
+              <YAxis width={55} tickFormatter={(v: number) => `${formatNumber(v, axisDigits)} %`} />
               <Tooltip formatter={v => formatSignedPercent(v as number, 1)} labelFormatter={d => formatDate(String(d))} />
               <Legend />
               <Line type="monotone" dataKey="own" name="Toi" stroke="#0088FE" strokeWidth={2} dot={false} isAnimationActive={false} />
