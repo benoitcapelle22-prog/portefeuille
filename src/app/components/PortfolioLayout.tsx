@@ -480,12 +480,9 @@ export function PortfolioLayout() {
     return (code: string) => countries.get(normalizeCode(code)) ?? "";
   }, [portfolioData]);
 
-  // Première opération, seulement si une devise étrangère est en jeu : sinon aucun taux passé n'est utile
-  const fxFrom = useMemo(() => {
-    const all = Object.values(portfolioData).flatMap(d => d.transactions);
-    if (!all.some(t => t.currency && t.currency !== "EUR") && !portfolios.some(p => p.currency && p.currency !== "EUR")) return null;
-    return all.map(t => toIsoDate(t.date)).filter(Boolean).sort()[0] ?? null;
-  }, [portfolioData, portfolios]);
+  // Première opération, même si tout est en euros : le MSCI World, lui, est coté en dollars
+  const fxFrom = useMemo(() => Object.values(portfolioData).flatMap(d => d.transactions)
+    .map(t => toIsoDate(t.date)).filter(Boolean).sort()[0] ?? null, [portfolioData]);
   const { getRateAt, incomplete: fxHistoryIncomplete } = useFxHistory(fxFrom, getConversionRate);
 
   const { currentCash, cashAt, cashBalancesAt } = useMemo(() => {
@@ -1201,7 +1198,7 @@ const handlePositionAction = (action: 'achat' | 'vente' | 'dividende', position:
           <div className="flex items-center gap-3">
             <TrendingUp className="size-6 sm:size-8 text-primary shrink-0" />
             <h1 className="text-lg sm:text-2xl md:text-3xl leading-tight">Suivi de Portefeuille Boursier</h1>
-            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.33</span>
+            <span className="text-xs text-muted-foreground/50 self-end pb-0.5">v4.34</span>
           </div>
 
           <PortfolioSelector

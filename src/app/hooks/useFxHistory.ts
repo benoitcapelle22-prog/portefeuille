@@ -4,7 +4,7 @@ import { rateOn, type GetRate, type RateTable } from "../utils/fx";
 
 /**
  * Taux de change depuis une date, pour valoriser le portefeuille dans le passé.
- * @param from première date utile, ou null si aucune devise étrangère n'est en jeu
+ * @param from première date utile, ou null s'il n'y a aucune opération
  */
 export function useFxHistory(from: string | null, getLiveRate: GetRate) {
   const [table, setTable] = useState<RateTable>({});
