@@ -10,10 +10,10 @@ import {
 import { normalizeCode } from "../utils/positions";
 import { formatCurrency, formatDate, formatMonthYear, formatNumber, formatSignedPercent } from "../utils/format";
 
-/** ETF qui réinvestissent leurs dividendes : la comparaison est juste avec un portefeuille qui en encaisse. */
+/** Indices hors dividendes réinvestis. Devise fixée ici : Yahoo ne la donne pas pour le MSCI World. */
 const BENCHMARKS = [
-  { code: "CW8.PA", label: "MSCI World" },
-  { code: "CACC.PA", label: "CAC 40" },
+  { code: "^990100-USD-STRD", label: "MSCI World", currency: "USD" },
+  { code: "^FCHI", label: "CAC 40", currency: "EUR" },
 ] as const;
 const PERIODS = [
   { years: 5, label: "5 ans" },
@@ -102,7 +102,8 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
     if (!result) return <p className="py-8 text-center text-sm text-muted-foreground">Chargement des cours passés…</p>;
     const { overall, yearly, byAccount, issues } = result;
 
-    const index = indexSeries?.[benchmark.code];
+    const prices = indexSeries?.[benchmark.code]?.prices;
+    const index = prices && { prices, currency: benchmark.currency };
     const ctx = { currency, getRateAt };
     const yearStart = yearly?.points[0].date;
     const yearTable = yearly && (
@@ -210,7 +211,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
             <li>Les titres et liquidités déjà détenus au début de la période comptent pour leur valeur à cette date.</li>
             <li>Un dépôt n'est pas compté comme un gain, ni un retrait comme une perte. Un retrait oublié améliore à tort le résultat.</li>
             <li>Les liquidités, les dividendes encaissés, les frais et les changes sont compris, tout est en {currency}.</li>
-            <li>L'indice est représenté par un ETF qui réinvestit les dividendes ({benchmark.code}), frais du fonds compris.</li>
+            <li>L'indice est hors dividendes réinvestis{benchmark.currency !== currency && `, converti de ${benchmark.currency} en ${currency}`}. Tes dividendes encaissés, eux, sont comptés dans ta performance.</li>
             <li>La plus forte baisse est mesurée chaque semaine : une chute de quelques jours peut ne pas apparaître.</li>
             <li>Les filtres de dates ci-dessous ne s'appliquent pas à cet encadré.</li>
           </ul>
