@@ -21,6 +21,8 @@ const PERIODS = [
   { years: 1, label: "1 an" },
   { years: 0, label: "Depuis le 1er janvier" },
 ] as const;
+/** Le tableau par année ne suit pas le menu de durée : il part toujours de cette date. */
+const TABLE_SINCE = "2022-01-01";
 const STORAGE_KEY = "perf_benchmark";
 const PERIOD_KEY = "perf_period";
 
@@ -69,9 +71,9 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
   const { years } = PERIODS.find(p => String(p.years) === period) ?? PERIODS[0];
   const since = periodStart(years, today);
 
-  const held = useMemo(() => neededPrices(accounts, today, since), [accounts, today, since]);
+  const held = useMemo(() => neededPrices(accounts, today, TABLE_SINCE), [accounts, today]);
   const series = usePriceSeries(held);
-  const indexSeries = usePriceSeries([{ code: benchmark.code, from: addDays(periodStart(PERIODS[0].years, today), -31), to: today }]);
+  const indexSeries = usePriceSeries([{ code: benchmark.code, from: addDays(TABLE_SINCE, -31), to: today }]);
 
   const result = useMemo(() => {
     if (!series) return null;
@@ -84,6 +86,8 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
     }));
     return {
       overall: computePerformance(inputs, ctx),
+      // Période la plus longue : elle porte aussi les avertissements
+      yearly: computePerformance(inputs, { ...ctx, since: TABLE_SINCE }),
       byAccount: inputs.length > 1
         ? inputs.flatMap(a => { const perf = computePerformance([a], ctx); return perf ? [{ id: a.id, name: a.name, perf }] : []; })
         : [],
@@ -96,11 +100,27 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
 
   const body = () => {
     if (!result) return <p className="py-8 text-center text-sm text-muted-foreground">Chargement des cours passés…</p>;
-    const { overall, byAccount, issues } = result;
-    if (!overall) return <p className="py-8 text-center text-sm text-muted-foreground">Rien à mesurer depuis le {formatDate(since)}.</p>;
+    const { overall, yearly, byAccount, issues } = result;
 
     const index = indexSeries?.[benchmark.code];
     const ctx = { currency, getRateAt };
+    const yearStart = yearly?.points[0].date;
+    const yearTable = yearly && (
+      <ComparisonTable title="Année" label={benchmark.label} rows={yearly.years.map(y => ({
+        key: String(y.year),
+        name: y.from === yearStart && !y.from.endsWith("-12-31") ? `${y.year} (dès le ${formatDate(addDays(y.from, 1), { day: "numeric", month: "short" })})`
+          : y.to === today && !today.endsWith("-12-31") ? `${y.year} (en cours)` : String(y.year),
+        own: y.value, index: benchmarkReturn(index, y.from, y.to, ctx),
+      }))} />
+    );
+    if (!overall || !yearly) {
+      return (
+        <div className="space-y-6">
+          <p className="py-8 text-center text-sm text-muted-foreground">Rien à mesurer depuis le {formatDate(since)}.</p>
+          {yearTable}
+        </div>
+      );
+    }
     const dates = overall.points.map(p => p.date);
     const start = dates[0];
     const indexGrowth = benchmarkGrowth(index, dates, ctx);
@@ -119,9 +139,9 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
 
     return (
       <div className="space-y-6">
-        {overall.missingDeposits.length > 0 && (
+        {yearly.missingDeposits.length > 0 && (
           <p className="text-sm text-amber-600">
-            Des dépôts semblent manquer : tes achats dépassent les liquidités saisies, jusqu'à {overall.missingDeposits
+            Des dépôts semblent manquer : tes achats dépassent les liquidités saisies, jusqu'à {yearly.missingDeposits
               .map(m => `${formatCurrency(m.amount, m.currency, 0)} (${m.account})`).join(", ")}. Ils sont supposés faits le jour
             où l'argent a manqué. Saisis-les à leur vraie date pour un résultat plus juste.
           </p>
@@ -180,12 +200,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
         </div>
 
         <div className={byAccount.length > 1 ? "grid gap-6 md:grid-cols-2 items-start" : ""}>
-          <ComparisonTable title="Année" label={benchmark.label} rows={overall.years.map(y => ({
-            key: String(y.year),
-            name: y.from === start && !start.endsWith("-12-31") ? `${y.year} (dès le ${formatDate(addDays(y.from, 1), { day: "numeric", month: "short" })})`
-              : y.to === today && !today.endsWith("-12-31") ? `${y.year} (en cours)` : String(y.year),
-            own: y.value, index: benchmarkReturn(index, y.from, y.to, ctx),
-          }))} />
+          {yearTable}
           {byAccount.length > 1 && (
             <ComparisonTable title="Portefeuille" label={benchmark.label} rows={byAccount.map(({ id, name, perf }) => ({
               key: id, name: `${name} (depuis ${formatMonthYear(addDays(perf.points[0].date, 1))})`,
@@ -197,6 +212,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
         <details className="text-sm text-muted-foreground">
           <summary className="cursor-pointer">Comment c'est calculé</summary>
           <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
+            <li>Le menu de durée règle les chiffres, la courbe et la comparaison par portefeuille. Le tableau par année part toujours du {formatDate(TABLE_SINCE)}.</li>
             <li>Les titres et liquidités déjà détenus au début de la période comptent pour leur valeur à cette date.</li>
             <li>Un dépôt n'est pas compté comme un gain, ni un retrait comme une perte. Un retrait oublié améliore à tort le résultat.</li>
             <li>Les liquidités, les dividendes encaissés, les frais et les changes sont compris, tout est en {currency}.</li>
