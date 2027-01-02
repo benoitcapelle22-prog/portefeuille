@@ -8,7 +8,7 @@ venir de la connexion et des règles d'accès (RLS), jamais de ces valeurs.
 |---|---|---|
 | Visiteur sans connexion | clé publique (`anon`) | aucun |
 | Application | propriétaire connecté | lecture et écriture |
-| `api/cron-prices.ts` | clé secrète, côté serveur uniquement | contourne la RLS |
+| `api/cron-prices.ts`, `api/cron-alerts.ts` | clé secrète, côté serveur uniquement | contourne la RLS |
 
 Tables : `portfolios`, `transactions`, `positions`, `closed_positions`,
 `settings`, `swing_plans`, `lt_plans`, `daily_prices`.
@@ -42,6 +42,20 @@ Exécuter `04_retenue_dividendes.sql` dans SQL Editor, d'abord sur PTF-dev, puis
 réelle au moment de publier. Le script ajoute deux colonnes vides à `transactions`. Tant qu'il
 n'est pas exécuté, l'application fonctionne, mais le pays et la retenue étrangère d'un dividende
 ne sont pas proposés à la saisie.
+
+## Mise à jour v4.35 : e-mail d'alertes
+
+Vercel appelle `/api/cron-alerts` du lundi au vendredi entre 21 h et 22 h UTC (22 h à 23 h à
+Paris en hiver, 23 h à minuit en été). Un e-mail part au premier passage, puis seulement s'il y a
+du nouveau. Aucun script SQL : l'état est gardé dans `settings`, clé `emailAlertsState`.
+
+Variables Vercel, pour l'environnement Production uniquement, suivies d'un redéploiement :
+
+- `SUPABASE_SECRET_KEY` et `CRON_SECRET` : voir plus haut. Vercel envoie lui-même `CRON_SECRET`.
+- `RESEND_API_KEY` : clé d'un compte gratuit [Resend](https://resend.com), droit « Sending access ».
+- `ALERT_EMAIL_TO` : l'adresse du compte Resend. Sans domaine vérifié, Resend refuse toute autre adresse.
+
+Pour essayer : Vercel > Settings > Cron Jobs > Run. En cas d'échec, View Logs en donne la raison.
 
 ## En cas de problème
 

@@ -170,7 +170,8 @@ function SwingPlanTab() {
     await handleAddTransaction(transaction, portfolioId);
     const targetPortfolioId = portfolioId ?? currentPortfolioId;
     if (triggerPlan?.stopPrice && targetPortfolioId && transaction.type === "achat") {
-      await updatePositionStopLoss(targetPortfolioId, transaction.code, triggerPlan.stopPrice);
+      // Le plan est en devise du titre ; le stop d'une position est enregistré dans la devise du portefeuille
+      await updatePositionStopLoss(targetPortfolioId, transaction.code, triggerPlan.stopPrice * (transaction.conversionRate || 1));
     }
     if (triggerPlan?.id) {
       await handleStatus(triggerPlan.id, "déclenché");
