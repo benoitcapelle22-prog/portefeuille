@@ -133,32 +133,26 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
       date: p.date, own: (p.growth - 1) * 100, index: indexGrowth[i] ? (indexGrowth[i].growth - 1) * 100 : undefined,
     }));
 
+    const warnings = [
+      yearly.missingDeposits.length > 0 && `Des dépôts semblent manquer : tes achats dépassent les liquidités saisies, jusqu'à ${yearly.missingDeposits
+        .map(m => `${formatCurrency(m.amount, m.currency, 0)} (${m.account})`).join(", ")}. Ils sont supposés faits le jour où l'argent a manqué. Saisis-les à leur vraie date pour un résultat plus juste.`,
+      issues.inconsistent.length > 0 && `Cours très différent de ton prix d'achat ou de vente : ${issues.inconsistent.join(", ")}. Vérifie la devise, ou si l'action a été divisée. Le résultat peut être faux.`,
+      issues.missing.length > 0 && `Pas de cours passé pour ${issues.missing.join(", ")} : compté à son prix d'achat jusqu'à sa vente ou jusqu'à aujourd'hui.`,
+      indexSeries && indexTotal === undefined && `${benchmark.label} : pas de cours au ${formatDate(start)}, la comparaison est incomplète.`,
+    ].filter((w): w is string => !!w);
     const levels = chart.flatMap(c => [c.own, c.index ?? 0]);
     const spread = Math.max(...levels) - Math.min(...levels);
     const axisDigits = spread < 0.5 ? 2 : spread < 5 ? 1 : 0;
 
     return (
       <div className="space-y-6">
-        {yearly.missingDeposits.length > 0 && (
-          <p className="text-sm text-amber-600">
-            Des dépôts semblent manquer : tes achats dépassent les liquidités saisies, jusqu'à {yearly.missingDeposits
-              .map(m => `${formatCurrency(m.amount, m.currency, 0)} (${m.account})`).join(", ")}. Ils sont supposés faits le jour
-            où l'argent a manqué. Saisis-les à leur vraie date pour un résultat plus juste.
-          </p>
-        )}
-        {issues.inconsistent.length > 0 && (
-          <p className="text-sm text-amber-600">
-            Cours très différent de ton prix d'achat ou de vente : {issues.inconsistent.join(", ")}. Vérifie la devise, ou si l'action
-            a été divisée. Le résultat peut être faux.
-          </p>
-        )}
-        {issues.missing.length > 0 && (
-          <p className="text-sm text-amber-600">
-            Pas de cours passé pour {issues.missing.join(", ")} : compté à son prix d'achat jusqu'à sa vente ou jusqu'à aujourd'hui.
-          </p>
-        )}
-        {indexSeries && indexTotal === undefined && (
-          <p className="text-sm text-amber-600">{benchmark.label} : pas de cours au {formatDate(start)}, la comparaison est incomplète.</p>
+        {warnings.length > 0 && (
+          <details className="text-sm text-amber-600">
+            <summary className="cursor-pointer">{warnings.length > 1 ? `${warnings.length} points à vérifier` : "1 point à vérifier"}</summary>
+            <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
+              {warnings.map(w => <li key={w}>{w}</li>)}
+            </ul>
+          </details>
         )}
 
         <div className="grid gap-4 sm:grid-cols-3">
