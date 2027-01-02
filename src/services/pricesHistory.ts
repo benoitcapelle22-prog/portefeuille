@@ -1,13 +1,15 @@
 import { supabase } from "../app/supabase";
+import type { PriceSeries } from "../app/utils/performance";
 import type { Quote } from "./quotes";
 
 /** Récupère l'historique Yahoo pour un symbole.
  *  fromDate/toDate optionnels pour une fenêtre précise (sinon 5 ans). */
-async function fetchYahooHistory(
-  symbol: string,
-  fromDate?: string,
-  toDate?: string
-): Promise<{ date: string; close: number }[]> {
+async function fetchYahooHistory(symbol: string, fromDate?: string, toDate?: string): Promise<PriceSeries["prices"]> {
+  return (await fetchPriceSeries(symbol, fromDate, toDate)).prices;
+}
+
+/** Comme `fetchYahooHistory`, avec la devise des cours. */
+export async function fetchPriceSeries(symbol: string, fromDate?: string, toDate?: string): Promise<PriceSeries> {
   let url: string;
   if (import.meta.env.DEV) {
     if (fromDate && toDate) {
@@ -24,21 +26,22 @@ async function fetchYahooHistory(
   }
 
   const res = await fetch(url);
-  if (!res.ok) return [];
+  if (!res.ok) return { prices: [], currency: null };
   const data = await res.json();
 
   if (import.meta.env.DEV) {
     const result = data?.chart?.result?.[0];
-    if (!result) return [];
+    if (!result) return { prices: [], currency: null };
     const timestamps: number[] = result.timestamp ?? [];
     const closes: (number | null)[] = result.indicators?.quote?.[0]?.close ?? [];
-    return timestamps
+    const prices = timestamps
       .map((ts, i) => ({ date: new Date(ts * 1000).toISOString().split("T")[0], close: closes[i] }))
       .filter((p): p is { date: string; close: number } =>
         p.close !== null && p.close !== undefined && Number.isFinite(p.close)
       );
+    return { prices, currency: result.meta?.currency ?? null };
   } else {
-    return data.prices ?? [];
+    return { prices: data.prices ?? [], currency: data.currency ?? null };
   }
 }
 

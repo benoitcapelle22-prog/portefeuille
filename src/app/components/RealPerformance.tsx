@@ -1,0 +1,212 @@
+import { useMemo, useState } from "react";
+import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
+import type { Position } from "./CurrentPositions";
+import { usePortfolio } from "./PortfolioLayout";
+import { usePriceSeries } from "../hooks/usePriceSeries";
+import {
+  annualize, benchmarkGrowth, benchmarkReturn, computePerformance, findPriceIssues, maxDrawdown, neededPrices, type PerformanceAccount,
+} from "../utils/performance";
+import { toIsoDate } from "../utils/positions";
+import { formatCurrency, formatDate, formatMonthYear, formatNumber, formatSignedPercent } from "../utils/format";
+
+/** ETF qui réinvestissent leurs dividendes : la comparaison est juste avec un portefeuille qui en encaisse. */
+const BENCHMARKS = [
+  { code: "CW8.PA", label: "MSCI World" },
+  { code: "CACC.PA", label: "CAC 40" },
+] as const;
+const STORAGE_KEY = "perf_benchmark";
+
+const tone = (v: number) => (v >= 0 ? "text-positive" : "text-negative");
+const percent = (v: number | undefined) => (v === undefined ? "—" : formatSignedPercent(v * 100, 1));
+const gap = (a: number, b: number | undefined) => (b === undefined ? "—" : `${a - b > 0 ? "+" : ""}${formatNumber((a - b) * 100, 1)} pts`);
+
+function ComparisonTable({ title, label, rows }: {
+  title: string; label: string; rows: { key: string; name: string; own: number; index: number | undefined }[];
+}) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="border-b text-muted-foreground">
+            <th className="py-2 pr-2 text-left font-medium">{title}</th>
+            <th className="py-2 px-2 text-right font-medium">Toi</th>
+            <th className="py-2 px-2 text-right font-medium">{label}</th>
+            <th className="py-2 pl-2 text-right font-medium">Écart</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(r => (
+            <tr key={r.key} className="border-b last:border-0">
+              <td className="py-2 pr-2 font-medium">{r.name}</td>
+              <td className={`py-2 px-2 text-right whitespace-nowrap ${tone(r.own)}`}>{percent(r.own)}</td>
+              <td className="py-2 px-2 text-right whitespace-nowrap text-muted-foreground">{percent(r.index)}</td>
+              <td className={`py-2 pl-2 text-right whitespace-nowrap font-medium ${r.index === undefined ? "text-muted-foreground" : tone(r.own - r.index)}`}>{gap(r.own, r.index)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** Performance hors dépôts et retraits, comparée à un indice. `positions` : positions du jour, valorisées. */
+export function RealPerformance({ positions }: { positions: Position[] }) {
+  const { accounts, currentPortfolio, getRateAt } = usePortfolio();
+  const currency = currentPortfolio?.currency || "EUR";
+  const today = new Date().toISOString().slice(0, 10);
+  const [chosen, setChosen] = useState(() => localStorage.getItem(STORAGE_KEY));
+  const benchmark = BENCHMARKS.find(b => b.code === chosen) ?? BENCHMARKS[0];
+
+  const held = useMemo(() => neededPrices(accounts, today), [accounts, today]);
+  const first = held.map(n => n.from).sort()[0];
+  const series = usePriceSeries(held);
+  const indexFrom = useMemo(() => {
+    const dates = accounts.flatMap(a => a.transactions.map(t => toIsoDate(t.date))).sort();
+    return [first, dates[0]].filter(Boolean).sort()[0];
+  }, [accounts, first]);
+  const indexSeries = usePriceSeries(indexFrom ? [{ code: benchmark.code, from: `${Number(indexFrom.slice(0, 4)) - 1}-12-01`, to: today }] : []);
+
+  const result = useMemo(() => {
+    if (!series) return null;
+    const ctx = { currency, today, getRateAt, series };
+    const inputs: PerformanceAccount[] = accounts.map(({ portfolio, transactions }) => ({
+      id: portfolio.id, name: portfolio.name, transactions,
+      settings: { currency: portfolio.currency || "EUR", cashByCurrencySince: portfolio.fees?.cashByCurrencySince },
+      positions: positions.filter(p => (p.portfolioId ?? portfolio.id) === portfolio.id),
+    }));
+    return {
+      overall: computePerformance(inputs, ctx),
+      byAccount: inputs.length > 1
+        ? inputs.flatMap(a => { const perf = computePerformance([a], ctx); return perf ? [{ id: a.id, name: a.name, perf }] : []; })
+        : [],
+      issues: findPriceIssues(accounts.flatMap(a => a.transactions), ctx),
+    };
+  }, [series, currency, today, getRateAt, accounts, positions]);
+
+  const choose = (code: string) => { localStorage.setItem(STORAGE_KEY, code); setChosen(code); };
+
+  const body = () => {
+    if (!result) return <p className="py-8 text-center text-sm text-muted-foreground">Chargement des cours passés…</p>;
+    const { overall, byAccount, issues } = result;
+    if (!overall) return <p className="py-8 text-center text-sm text-muted-foreground">Aucune opération à mesurer.</p>;
+
+    const index = indexSeries?.[benchmark.code];
+    const ctx = { currency, getRateAt };
+    const dates = overall.points.map(p => p.date);
+    const start = dates[0];
+    const indexGrowth = benchmarkGrowth(index, dates, ctx);
+    const indexTotal = benchmarkReturn(index, start, today, ctx);
+    const annualized = annualize(overall.total, start, today);
+    const drawdown = maxDrawdown(overall.points);
+    const indexDrawdown = indexGrowth.length > 0 ? maxDrawdown(indexGrowth) : undefined;
+    const chart = overall.points.map((p, i) => ({
+      date: p.date, own: (p.growth - 1) * 100, index: indexGrowth[i] ? (indexGrowth[i].growth - 1) * 100 : undefined,
+    }));
+
+    return (
+      <div className="space-y-6">
+        {overall.missingDeposits.length > 0 && (
+          <p className="text-sm text-amber-600">
+            Des dépôts semblent manquer : tes achats dépassent les liquidités saisies, jusqu'à {overall.missingDeposits
+              .map(m => `${formatCurrency(m.amount, m.currency, 0)} (${m.account})`).join(", ")}. Ils sont supposés faits le jour
+            où l'argent a manqué. Saisis-les à leur vraie date pour un résultat plus juste.
+          </p>
+        )}
+        {issues.inconsistent.length > 0 && (
+          <p className="text-sm text-amber-600">
+            Cours très différent de ton prix d'achat ou de vente : {issues.inconsistent.join(", ")}. Vérifie la devise, ou si l'action
+            a été divisée. Le résultat peut être faux.
+          </p>
+        )}
+        {issues.missing.length > 0 && (
+          <p className="text-sm text-amber-600">
+            Pas de cours passé pour {issues.missing.join(", ")} : compté à son prix d'achat jusqu'à sa vente ou jusqu'à aujourd'hui.
+          </p>
+        )}
+        {indexSeries && indexTotal === undefined && (
+          <p className="text-sm text-amber-600">{benchmark.label} : pas de cours au {formatDate(start)}, la comparaison est incomplète.</p>
+        )}
+
+        <div className="grid gap-4 sm:grid-cols-3">
+          <div>
+            <p className="text-sm font-medium text-muted-foreground">Depuis le {formatDate(start)}</p>
+            <p className={`text-2xl font-bold ${tone(overall.total)}`}>{percent(overall.total)}</p>
+            <p className="text-xs text-muted-foreground">{benchmark.label} : {percent(indexTotal)}</p>
+          </div>
+          <div>
+            <p className="text-sm font-medium text-muted-foreground">En moyenne par an</p>
+            <p className={`text-2xl font-bold ${annualized === undefined ? "" : tone(annualized)}`}>{percent(annualized)}</p>
+            <p className="text-xs text-muted-foreground">
+              {annualized === undefined ? "Moins d'un an d'historique"
+                : `${benchmark.label} : ${percent(indexTotal === undefined ? undefined : annualize(indexTotal, start, today))}`}
+            </p>
+          </div>
+          <div>
+            <p className="text-sm font-medium text-muted-foreground">Plus forte baisse</p>
+            <p className="text-2xl font-bold text-negative">{percent(drawdown?.value ?? 0)}</p>
+            <p className="text-xs text-muted-foreground">
+              {drawdown && `${formatMonthYear(drawdown.from)} à ${formatMonthYear(drawdown.to)} · `}
+              {benchmark.label} : {percent(indexDrawdown === undefined ? undefined : indexDrawdown?.value ?? 0)}
+            </p>
+          </div>
+        </div>
+
+        <div className="h-[240px] sm:h-[320px]">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={chart}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="date" tickFormatter={formatMonthYear} minTickGap={40} />
+              <YAxis width={55} tickFormatter={(v: number) => `${formatNumber(v, 0)} %`} />
+              <Tooltip formatter={v => formatSignedPercent(v as number, 1)} labelFormatter={d => formatDate(String(d))} />
+              <Legend />
+              <Line type="monotone" dataKey="own" name="Toi" stroke="#0088FE" strokeWidth={2} dot={false} isAnimationActive={false} />
+              <Line type="monotone" dataKey="index" name={benchmark.label} stroke="#94a3b8" strokeWidth={2} strokeDasharray="5 5" dot={false} isAnimationActive={false} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className={byAccount.length > 1 ? "grid gap-6 md:grid-cols-2 items-start" : ""}>
+          <ComparisonTable title="Année" label={benchmark.label} rows={overall.years.map(y => ({
+            key: String(y.year),
+            name: y.from === start && !start.endsWith("-12-31") ? `${y.year} (dès le ${formatDate(y.from, { day: "numeric", month: "short" })})`
+              : y.to === today && !today.endsWith("-12-31") ? `${y.year} (en cours)` : String(y.year),
+            own: y.value, index: benchmarkReturn(index, y.from, y.to, ctx),
+          }))} />
+          {byAccount.length > 1 && (
+            <ComparisonTable title="Portefeuille" label={benchmark.label} rows={byAccount.map(({ id, name, perf }) => ({
+              key: id, name: `${name} (depuis ${formatMonthYear(perf.points[0].date)})`,
+              own: perf.total, index: benchmarkReturn(index, perf.points[0].date, today, ctx),
+            }))} />
+          )}
+        </div>
+
+        <details className="text-sm text-muted-foreground">
+          <summary className="cursor-pointer">Comment c'est calculé</summary>
+          <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
+            <li>Un dépôt n'est pas compté comme un gain, ni un retrait comme une perte. Un retrait oublié améliore à tort le résultat.</li>
+            <li>Les liquidités, les dividendes encaissés, les frais et les changes sont compris, tout est en {currency}.</li>
+            <li>L'indice est représenté par un ETF qui réinvestit les dividendes ({benchmark.code}), frais du fonds compris.</li>
+            <li>La plus forte baisse est mesurée chaque semaine : une chute de quelques jours peut ne pas apparaître.</li>
+            <li>Les filtres de dates ci-dessus ne s'appliquent pas à cet encadré.</li>
+          </ul>
+        </details>
+      </div>
+    );
+  };
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+        <CardTitle>Performance réelle</CardTitle>
+        <label className="flex items-center gap-2 text-sm">
+          Comparer à
+          <select value={benchmark.code} onChange={e => choose(e.target.value)} className="border rounded px-2 py-1 text-sm bg-background text-foreground">
+            {BENCHMARKS.map(b => <option key={b.code} value={b.code}>{b.label}</option>)}
+          </select>
+        </label>
+      </CardHeader>
+      <CardContent>{body()}</CardContent>
+    </Card>
+  );
+}
