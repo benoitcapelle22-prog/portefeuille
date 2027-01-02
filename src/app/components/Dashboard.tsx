@@ -404,6 +404,37 @@ export function Dashboard({
     { key: "trading"      as Tab, label: "Stat Trading", icon: Target },
   ];
 
+  /** Filtre dates + année (valorisation + performance). */
+  const dateFilters = (
+    <Card>
+      <CardContent className="pt-6">
+        <div className="flex gap-3 items-center flex-wrap">
+          <select
+            value={yearFilter}
+            onChange={e => setYearFilter(e.target.value)}
+            className="border rounded px-2 py-1 text-sm bg-background text-foreground"
+          >
+            <option value="all">Toutes les années</option>
+            {availableYearsValPerf.map(y => <option key={y} value={y}>{y}</option>)}
+          </select>
+          <div className="flex gap-2 items-center">
+            <label className="text-sm font-medium">Date de début :</label>
+            <Input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} className="w-40" />
+          </div>
+          <div className="flex gap-2 items-center">
+            <label className="text-sm font-medium">Date de fin :</label>
+            <Input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} className="w-40" />
+          </div>
+          {hasActiveFilters && (
+            <Button variant="outline" size="sm" onClick={resetFilters}>
+              <X className="h-4 w-4 mr-1" /> Réinitialiser
+            </Button>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="space-y-6">
@@ -411,36 +442,7 @@ export function Dashboard({
       {/* Onglets */}
       <TabNav tabs={tabs} active={activeTab} onChange={setActiveTab} />
 
-      {/* Filtre dates + année (valorisation + performance) */}
-      {activeTab !== "trading" && (
-        <Card>
-          <CardContent className="pt-6">
-            <div className="flex gap-3 items-center flex-wrap">
-              <select
-                value={yearFilter}
-                onChange={e => setYearFilter(e.target.value)}
-                className="border rounded px-2 py-1 text-sm bg-background text-foreground"
-              >
-                <option value="all">Toutes les années</option>
-                {availableYearsValPerf.map(y => <option key={y} value={y}>{y}</option>)}
-              </select>
-              <div className="flex gap-2 items-center">
-                <label className="text-sm font-medium">Date de début :</label>
-                <Input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} className="w-40" />
-              </div>
-              <div className="flex gap-2 items-center">
-                <label className="text-sm font-medium">Date de fin :</label>
-                <Input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} className="w-40" />
-              </div>
-              {hasActiveFilters && (
-                <Button variant="outline" size="sm" onClick={resetFilters}>
-                  <X className="h-4 w-4 mr-1" /> Réinitialiser
-                </Button>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      {activeTab === "valorisation" && dateFilters}
 
       {/* Sélecteur d'année (stat trading) */}
       {activeTab === "trading" && (
@@ -621,6 +623,7 @@ export function Dashboard({
       {activeTab === "performance" && (
         <div className="space-y-6">
           <RealPerformance positions={positions} />
+          {dateFilters}
           <Card>
             <CardHeader><CardTitle>Gains en montant</CardTitle></CardHeader>
             <CardContent>
