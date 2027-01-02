@@ -59,6 +59,14 @@ export interface Performance {
 const DAY = 86_400_000;
 export const addDays = (date: string, days: number) => new Date(Date.parse(date) + days * DAY).toISOString().slice(0, 10);
 
+/** Premier jour mesuré pour une durée en années, ou depuis le 1er janvier (0). */
+export function periodStart(years: number, today: string): string {
+  if (years === 0) return `${today.slice(0, 4)}-01-01`;
+  const start = new Date(today);
+  start.setUTCFullYear(start.getUTCFullYear() - years);
+  return addDays(start.toISOString().slice(0, 10), 1); // la veille donne la valeur de départ
+}
+
 /** Dernier cours connu à cette date. */
 export function closeOn(series: PriceSeries | undefined, date: string): number | undefined {
   const prices = series?.prices ?? [];

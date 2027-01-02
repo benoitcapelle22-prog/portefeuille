@@ -5,7 +5,7 @@ import type { Position } from "./CurrentPositions";
 import { usePortfolio } from "./PortfolioLayout";
 import { usePriceSeries } from "../hooks/usePriceSeries";
 import {
-  addDays, annualize, benchmarkGrowth, benchmarkReturn, computePerformance, findPriceIssues, maxDrawdown, neededPrices, type PerformanceAccount,
+  addDays, annualize, benchmarkGrowth, benchmarkReturn, computePerformance, findPriceIssues, maxDrawdown, neededPrices, periodStart, type PerformanceAccount,
 } from "../utils/performance";
 import { normalizeCode } from "../utils/positions";
 import { formatCurrency, formatDate, formatMonthYear, formatNumber, formatSignedPercent } from "../utils/format";
@@ -15,9 +15,14 @@ const BENCHMARKS = [
   { code: "CW8.PA", label: "MSCI World" },
   { code: "CACC.PA", label: "CAC 40" },
 ] as const;
-/** Les années précédentes ne sont pas mesurées ; leurs opérations donnent la valeur de départ. */
-const SINCE = "2021-01-01";
+const PERIODS = [
+  { years: 5, label: "5 ans" },
+  { years: 3, label: "3 ans" },
+  { years: 1, label: "1 an" },
+  { years: 0, label: "Depuis le 1er janvier" },
+] as const;
 const STORAGE_KEY = "perf_benchmark";
+const PERIOD_KEY = "perf_period";
 
 const tone = (v: number) => (v >= 0 ? "text-positive" : "text-negative");
 const percent = (v: number | undefined) => (v === undefined ? "—" : formatSignedPercent(v * 100, 1));
@@ -60,13 +65,17 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
   const [chosen, setChosen] = useState(() => localStorage.getItem(STORAGE_KEY));
   const benchmark = BENCHMARKS.find(b => b.code === chosen) ?? BENCHMARKS[0];
 
-  const held = useMemo(() => neededPrices(accounts, today, SINCE), [accounts, today]);
+  const [period, setPeriod] = useState(() => localStorage.getItem(PERIOD_KEY));
+  const { years } = PERIODS.find(p => String(p.years) === period) ?? PERIODS[0];
+  const since = periodStart(years, today);
+
+  const held = useMemo(() => neededPrices(accounts, today, since), [accounts, today, since]);
   const series = usePriceSeries(held);
-  const indexSeries = usePriceSeries([{ code: benchmark.code, from: addDays(SINCE, -31), to: today }]);
+  const indexSeries = usePriceSeries([{ code: benchmark.code, from: addDays(periodStart(PERIODS[0].years, today), -31), to: today }]);
 
   const result = useMemo(() => {
     if (!series) return null;
-    const ctx = { currency, today, since: SINCE, getRateAt, series };
+    const ctx = { currency, today, since, getRateAt, series };
     const measured = new Set(held.map(n => n.code));
     const inputs: PerformanceAccount[] = accounts.map(({ portfolio, transactions }) => ({
       id: portfolio.id, name: portfolio.name, transactions,
@@ -80,14 +89,15 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
         : [],
       issues: findPriceIssues(accounts.flatMap(a => a.transactions).filter(t => measured.has(normalizeCode(t.code))), ctx),
     };
-  }, [series, held, currency, today, getRateAt, accounts, positions]);
+  }, [series, held, currency, today, since, getRateAt, accounts, positions]);
 
   const choose = (code: string) => { localStorage.setItem(STORAGE_KEY, code); setChosen(code); };
+  const choosePeriod = (value: string) => { localStorage.setItem(PERIOD_KEY, value); setPeriod(value); };
 
   const body = () => {
     if (!result) return <p className="py-8 text-center text-sm text-muted-foreground">Chargement des cours passés…</p>;
     const { overall, byAccount, issues } = result;
-    if (!overall) return <p className="py-8 text-center text-sm text-muted-foreground">Rien à mesurer depuis le {formatDate(SINCE)}.</p>;
+    if (!overall) return <p className="py-8 text-center text-sm text-muted-foreground">Rien à mesurer depuis le {formatDate(since)}.</p>;
 
     const index = indexSeries?.[benchmark.code];
     const ctx = { currency, getRateAt };
@@ -136,7 +146,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
             <p className="text-sm font-medium text-muted-foreground">En moyenne par an</p>
             <p className={`text-2xl font-bold ${annualized === undefined ? "" : tone(annualized)}`}>{percent(annualized)}</p>
             <p className="text-xs text-muted-foreground">
-              {annualized === undefined ? "Moins d'un an d'historique"
+              {annualized === undefined ? "Moins d'un an mesuré"
                 : `${benchmark.label} : ${percent(indexTotal === undefined ? undefined : annualize(indexTotal, start, today))}`}
             </p>
           </div>
@@ -182,7 +192,7 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
         <details className="text-sm text-muted-foreground">
           <summary className="cursor-pointer">Comment c'est calculé</summary>
           <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
-            <li>La mesure commence au plus tôt le {formatDate(SINCE)}. Les titres et liquidités détenus avant comptent pour leur valeur à cette date.</li>
+            <li>Les titres et liquidités déjà détenus au début de la période comptent pour leur valeur à cette date.</li>
             <li>Un dépôt n'est pas compté comme un gain, ni un retrait comme une perte. Un retrait oublié améliore à tort le résultat.</li>
             <li>Les liquidités, les dividendes encaissés, les frais et les changes sont compris, tout est en {currency}.</li>
             <li>L'indice est représenté par un ETF qui réinvestit les dividendes ({benchmark.code}), frais du fonds compris.</li>
@@ -197,7 +207,12 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
   return (
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-        <CardTitle>Performance réelle</CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>Performance réelle</CardTitle>
+          <select aria-label="Durée" value={years} onChange={e => choosePeriod(e.target.value)} className="border rounded px-2 py-1 text-sm bg-background text-foreground">
+            {PERIODS.map(p => <option key={p.years} value={p.years}>{p.label}</option>)}
+          </select>
+        </div>
         <label className="flex items-center gap-2 text-sm">
           Comparer à
           <select value={benchmark.code} onChange={e => choose(e.target.value)} className="border rounded px-2 py-1 text-sm bg-background text-foreground">

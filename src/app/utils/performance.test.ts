@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Transaction } from "../components/TransactionForm";
 import {
-  annualize, benchmarkReturn, closeOn, computePerformance, externalFlows, findPriceIssues, maxDrawdown, neededPrices,
+  addDays, annualize, benchmarkReturn, closeOn, computePerformance, externalFlows, findPriceIssues, maxDrawdown, neededPrices, periodStart,
   type PerformanceAccount, type PerformanceContext, type PriceSeries,
 } from "./performance";
 
@@ -163,4 +163,9 @@ it("ne demande les cours d'un titre vendu que jusqu'à sa vente", () => {
   ] }], "2024-12-31")).toEqual([
     { code: "AAA", from: "2024-01-05", to: "2024-02-01" }, { code: "BBB", from: "2024-03-05", to: "2024-12-31" },
   ]);
+});
+
+it("fait partir chaque durée du bon jour", () => {
+  expect([5, 3, 1, 0].map(y => periodStart(y, "2027-01-02"))).toEqual(["2022-01-03", "2024-01-03", "2026-01-03", "2027-01-01"]);
+  expect(annualize(0.1, addDays(periodStart(1, "2027-01-02"), -1), "2027-01-02")).toBeCloseTo(0.1, 3);
 });
