@@ -146,15 +146,6 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
 
     return (
       <div className="space-y-6">
-        {warnings.length > 0 && (
-          <details className="text-sm text-amber-600">
-            <summary className="cursor-pointer">{warnings.length > 1 ? `${warnings.length} points à vérifier` : "1 point à vérifier"}</summary>
-            <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
-              {warnings.map(w => <li key={w}>{w}</li>)}
-            </ul>
-          </details>
-        )}
-
         <div className="grid gap-4 sm:grid-cols-3">
           <div>
             <p className="text-sm font-medium text-muted-foreground">Depuis le {formatDate(addDays(start, 1))}</p>
@@ -202,6 +193,15 @@ export function RealPerformance({ positions }: { positions: Position[] }) {
             }))} />
           )}
         </div>
+
+        {warnings.length > 0 && (
+          <details className="text-sm text-amber-600">
+            <summary className="cursor-pointer">{warnings.length > 1 ? `${warnings.length} points à vérifier` : "1 point à vérifier"}</summary>
+            <ul className="mt-2 list-disc pl-5 space-y-1 text-xs">
+              {warnings.map(w => <li key={w}>{w}</li>)}
+            </ul>
+          </details>
+        )}
 
         <details className="text-sm text-muted-foreground">
           <summary className="cursor-pointer">Comment c'est calculé</summary>
